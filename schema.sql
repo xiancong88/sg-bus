@@ -101,7 +101,8 @@ ON CONFLICT DO NOTHING;
 -- Each call of a service at a stop. Most stops have one per service. An interchange often
 -- has two: a direction that starts there and one that ends there. Some stops are served in
 -- both directions, and a loop can pass the same stop twice in one direction (visit_number,
--- as LTA counts them). Buses on a call that `ends_here` can't be boarded.
+-- as LTA counts them). Buses on a call that `ends_here` can't be boarded. Where one
+-- `starts_here`, LTA has no GPS for it yet, only when it's scheduled to leave.
 CREATE OR REPLACE VIEW stop_passes AS
 SELECT r.bus_stop_code, r.service_no, r.direction,
        (row_number() OVER (PARTITION BY r.bus_stop_code, r.service_no, r.direction
@@ -109,7 +110,8 @@ SELECT r.bus_stop_code, r.service_no, r.direction,
        r.stop_sequence,
        terminus.bus_stop_code AS destination_code,
        r.stop_sequence = terminus.stop_sequence AS ends_here,
-       r.wd_first_bus, r.wd_last_bus, r.sat_first_bus, r.sat_last_bus, r.sun_first_bus, r.sun_last_bus
+       r.wd_first_bus, r.wd_last_bus, r.sat_first_bus, r.sat_last_bus, r.sun_first_bus, r.sun_last_bus,
+       r.stop_sequence = 1 AS starts_here
 FROM bus_routes r,
      LATERAL (SELECT t.bus_stop_code, t.stop_sequence FROM bus_routes t
               WHERE t.service_no = r.service_no AND t.direction = r.direction
@@ -148,7 +150,7 @@ WITH times AS (
     SELECT bus_stop_code, service_no, day_type,
            extract(epoch FROM f)::int / 60 + CASE WHEN greatest(f, l) < '03:00' THEN 1440 ELSE 0 END AS first_min,
            extract(epoch FROM l)::int / 60 AS last_min,
-           direction, visit_number, destination_code, ends_here
+           direction, visit_number, destination_code, ends_here, starts_here
     FROM stop_passes,
          LATERAL (VALUES ('wd', wd_first_bus, wd_last_bus),
                          ('sat', sat_first_bus, sat_last_bus),
@@ -157,7 +159,7 @@ WITH times AS (
 )
 SELECT bus_stop_code, service_no, day_type, first_min,
        last_min + CASE WHEN last_min < first_min THEN 1440 ELSE 0 END AS last_min,
-       direction, visit_number, destination_code, ends_here
+       direction, visit_number, destination_code, ends_here, starts_here
 FROM times;
 
 -- When a service day ends at a stop: halfway through the overnight gap between its last
@@ -294,6 +296,8 @@ $$;
 --   * days the poller didn't fully cover, or that aren't packed yet
 --   * days_no_gps: a bus without live GPS was due before the first tracked one, or one whose
 --     direction isn't known came before it, so we can't say how long the wait was
+-- Where p_service starts at p_stop there's no GPS, but buses leave when they're scheduled
+-- to, give or take a minute or two, so there the scheduled times count.
 DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval);
 DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval, timestamptz);
 DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval, timestamptz, int);
@@ -310,7 +314,7 @@ CREATE FUNCTION typical_wait(
 RETURNS TABLE (days int, days_no_bus int, median_wait_min numeric, p90_wait_min numeric, days_no_gps int)
 LANGUAGE sql STABLE AS $$
     WITH passes AS MATERIALIZED (
-        SELECT s.direction, s.visit_number, s.day_type, s.first_min, s.last_min
+        SELECT s.direction, s.visit_number, s.day_type, s.first_min, s.last_min, s.starts_here
         FROM service_times s
         WHERE s.bus_stop_code = p_stop AND s.service_no = p_service AND NOT s.ends_here
           AND s.direction = coalesce(p_direction, s.direction)
@@ -342,7 +346,11 @@ LANGUAGE sql STABLE AS $$
               )
     ),
     history AS MATERIALIZED (
-        SELECT h.arrived_at, h.monitored AND h.direction IS NOT NULL AS tracked
+        SELECT h.arrived_at,
+               h.direction IS NOT NULL AND (
+                   h.monitored OR EXISTS (SELECT 1 FROM passes s WHERE s.starts_here AND s.direction = h.direction
+                                                                   AND s.visit_number = h.visit_number)
+               ) AS tracked
         FROM stop_history(p_stop, p_service,
                           (SELECT min(t0) FROM dates), (SELECT max(t0) FROM dates) + p_horizon) h
         WHERE h.direction IS NULL

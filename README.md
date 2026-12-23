@@ -48,7 +48,8 @@ daily.py         │  arrivals, coverage ───────┼── pack ─
 - **Coverage:** every poll cycle is logged, and packed into Neon as periods of continuous
   polling, so analysis can tell "no bus came" from "the poller or the API was down".
 - **Buses without live GPS** are kept, but apart: one was due, but its time is only the
-  timetable's. They never count as a measured arrival or as a missing bus.
+  timetable's. They never count as a measured arrival or as a missing bus. The exception is
+  a service's first stop, where LTA never has GPS but buses leave when they're scheduled to.
 - **Packing:** each finished service day becomes one row per stop and service, with arrival
   times as 2-byte offsets (4-second resolution): about 4 bytes per arrival, ~9 MB a day,
   so ~100 days of history per GB; buses without GPS add to that. A service day ends halfway
@@ -252,10 +253,13 @@ Then run `daily.py` to create the new tables.
 - **If every stop you poll has the same gap in service** (say, only peak-hour services), the
   gap looks like an outage: it's left out of the history, with the last bus before it.
 - **Coverage is for the poller as a whole,** not per stop: it doesn't notice one stop failing.
-- **There's no history to be had at a service's first stop.** LTA only gives timetable times
-  there, never GPS, so predictions at the interchange where a service starts can only use its
-  published frequency. At the second stop about half the buses have GPS when they arrive,
-  from the third nearly all (sampled live, one weekday evening in December 2026).
+- **At a service's first stop the history is of scheduled times,** marked "of scheduled times"
+  in predictions. LTA has no GPS there, so a bus that left late or never ran doesn't show.
+  In a first short live check, 7 of 9 buses were out of the interchange 1 to 2 minutes after
+  their time, and one took 3.5. `backtest.py` leaves these stops out, as there's nothing to
+  check them against.
+- **The second stop has the thinnest history.** Only about half the buses there have GPS when
+  they arrive; from the third stop nearly all do.
 - **Directions and loops rely on what LTA says about each bus:** its destination for the
   direction, and its visit number for which pass of a loop it's on.
   Services 358 and 382 run two loops from one terminus, with the same destination both ways,

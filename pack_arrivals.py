@@ -58,13 +58,19 @@ def pack_events(rows, day: date, cutoffs: dict[tuple[str, str], int]) -> list[tu
     midnight = sg_midnight(day)
     groups: dict[tuple, tuple[list[int], list[int]]] = defaultdict(lambda: ([], []))
     for stop, service, destination, visit, eta, seen, gone, monitored in rows:
-        estimate = min(max(eta, seen), gone)  # LTA's last prediction, clamped to when it must have passed
+        if monitored:
+            estimate = min(max(eta, seen), gone)  # LTA's last prediction, clamped to when it must have passed
+        else:
+            # The scheduled time. LTA drops it from the list over a minute later whatever the
+            # bus does, so when that was says nothing
+            estimate = eta
         if service_date_of(estimate, cutoffs.get((stop, service), DEFAULT_CUTOFF_MIN)) != day:
             continue
         offset = round((estimate - midnight) / UNIT_SECONDS)
         if 0 <= offset <= MAX_OFFSET:  # always true with cutoffs capped at noon
             groups[(stop, service, visit or 1, day, destination or "")][0 if monitored else 1].append(offset)
-    return [(*key, sorted(gps), sorted(no_gps) or None) for key, (gps, no_gps) in groups.items()]
+    # A set, as a scheduled bus that's missing from one response is recorded again
+    return [(*key, sorted(gps), sorted(set(no_gps)) or None) for key, (gps, no_gps) in groups.items()]
 
 
 def coverage_runs(cycles) -> list[tuple[float, float, str | None]]:

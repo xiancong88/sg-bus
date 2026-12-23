@@ -165,9 +165,15 @@ def main() -> None:
         found = []
         for stop in stops:
             for service in load_services(conn, stop, since):
-                found += trials(service, days)
+                # Where it starts we only know the schedule, not when the bus really left, so
+                # there's nothing to check a prediction against
+                if not service.starts_here:
+                    found += trials(service, days)
     if not found:
-        sys.exit("Nothing to compare yet: it needs a predicted day and an earlier one of the same kind")
+        sys.exit(
+            "Nothing to compare: it needs a predicted day and an earlier one of the same kind,"
+            " at stops that aren't the first on a service's route"
+        )
     print(f"{len(stops)} stops, {days[-1]:%d %b} to {last:%d %b %Y}\n")
     print("\n".join(report(found)))
 

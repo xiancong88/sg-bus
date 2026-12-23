@@ -56,6 +56,9 @@ class Service:
     untracked: list[float] = field(default_factory=list)  # buses without live GPS or a known direction, sorted
     coverage: list[tuple[float, float]] = field(default_factory=list)
     holidays: set[date] = field(default_factory=set)
+    # It starts at this stop. LTA has no GPS for it yet, so `tracked` has the times it was
+    # scheduled to leave: buses do, give or take a minute or two
+    starts_here: bool = False
     _waits: dict = field(default_factory=dict, repr=False)
 
     def day_type(self, d: date) -> str:
@@ -101,6 +104,7 @@ class Prediction:
     name: str
     kind: str  # day type: 'wd', 'sat' or 'sun'
     days: int  # days of history it's based on
+    scheduled: bool  # that history is of scheduled departures, not of when buses really came
     headway: float | None  # LTA's published minutes between buses
     # Waits in minutes: 1 day in 10 is shorter than `early`, half are shorter than `wait`, and
     # 1 in 10 is longer than `late`. math.inf = no bus in HORIZON_MIN.
@@ -199,7 +203,7 @@ def predict(service: Service, d: date, minute: float, until: date) -> Prediction
     if not samples:
         return None
     return Prediction(
-        service.name, kind, days, service.headway(minute),
+        service.name, kind, days, service.starts_here, service.headway(minute),
         *(quantile(samples, q) for q in (0.1, 0.5, 0.9)),
         no_bus_share=sum(weight for wait, weight in history if wait == math.inf) / days if days else 0.0,
     )
@@ -213,16 +217,16 @@ def load_services(conn: psycopg.Connection, stop: str, since: date, service_no: 
     params = {"stop": stop, "svc": service_no, "since": datetime.combine(since, datetime.min.time(), SG)}
     passes: dict[tuple[str, int, int], Service] = {}  # by service number, direction and visit
     ends: dict[tuple[str, int, int], str] = {}
-    for svc, direction, visit, end, kind, first, last, cutoff in conn.execute(
+    for svc, direction, visit, end, kind, first, last, cutoff, starts_here in conn.execute(
         "SELECT service_no, direction, visit_number, coalesce(b.description, destination_code),"
-        " day_type, first_min, last_min, cutoff_min"
+        " day_type, first_min, last_min, cutoff_min, starts_here"
         " FROM service_times JOIN service_day_cutoffs USING (bus_stop_code, service_no)"
         " LEFT JOIN bus_stops b ON b.bus_stop_code = destination_code"
         " WHERE service_times.bus_stop_code = %(stop)s AND service_no = coalesce(%(svc)s::text, service_no)"
         " AND NOT ends_here ORDER BY service_no, direction, visit_number", params,
     ):
         key = (svc, direction, visit)
-        service = passes.setdefault(key, Service(svc, defaultdict(list), cutoff))
+        service = passes.setdefault(key, Service(svc, defaultdict(list), cutoff, starts_here=starts_here))
         service.times[kind].append((first, last))
         ends[key] = end
     if not passes:
@@ -253,7 +257,7 @@ def load_services(conn: psycopg.Connection, stop: str, since: date, service_no: 
                 if s == svc:
                     service.untracked.append(arrived_at)
         elif service := passes.get((svc, direction, visit)):  # else it ended here
-            (service.tracked if monitored else service.untracked).append(arrived_at)
+            (service.tracked if monitored or service.starts_here else service.untracked).append(arrived_at)
 
     # Only from `since`, like the arrivals: before it we'd seem to have watched and seen no bus
     coverage = conn.execute(
@@ -282,7 +286,7 @@ def basis(p: Prediction) -> str:
     published = f"LTA's every {p.headway:g} min" if p.headway else "LTA's first bus time"
     if not p.days:
         return f"no history, only {published}"
-    days = f"{p.days} {KIND_NAMES[p.kind][p.days != 1]}"
+    days = f"{p.days} {KIND_NAMES[p.kind][p.days != 1]}{' of scheduled times' if p.scheduled else ''}"
     return f"only {days}, and {published}" if p.days < 5 and p.headway else days
 
 

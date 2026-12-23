@@ -36,10 +36,12 @@ class World:
         neon.execute(
             "INSERT INTO bus_routes (service_no, direction, stop_sequence, bus_stop_code, wd_first_bus, wd_last_bus,"
             " sat_first_bus, sat_last_bus, sun_first_bus, sun_last_bus) VALUES"
-            " ('92', 1, 1, 'S', '05:30', '23:30', '05:30', '23:30', '05:30', '23:30'),"
-            " ('N', 1, 1, 'S', '22:00', '02:00', '22:00', '02:00', NULL, NULL),"  # no Sunday-night service
-            " ('92', 1, 2, 'END', '05:40', '23:40', '05:40', '23:40', '05:40', '23:40'),"
-            " ('N', 1, 2, 'END', '22:10', '02:10', '22:10', '02:10', NULL, NULL)"
+            " ('92', 1, 1, 'START', '05:20', '23:20', '05:20', '23:20', '05:20', '23:20'),"
+            " ('92', 1, 2, 'S', '05:30', '23:30', '05:30', '23:30', '05:30', '23:30'),"
+            " ('92', 1, 3, 'END', '05:40', '23:40', '05:40', '23:40', '05:40', '23:40'),"
+            " ('N', 1, 1, 'START', '21:50', '01:50', '21:50', '01:50', NULL, NULL),"  # no Sunday-night service
+            " ('N', 1, 2, 'S', '22:00', '02:00', '22:00', '02:00', NULL, NULL),"
+            " ('N', 1, 3, 'END', '22:10', '02:10', '22:10', '02:10', NULL, NULL)"
         )
 
     def route(self, service: str, *directions: list[str], first="05:30", last="23:30"):
@@ -383,6 +385,23 @@ def test_buses_that_end_here_cannot_be_boarded(neon, tmp_path):
     assert "7A" not in waits
     assert world.wait("7")["median_wait_min"] == 12
     assert world.wait("7A")["days"] == 0
+
+
+def test_scheduled_times_count_where_a_service_starts(neon, tmp_path):
+    from predict import load_services, predict
+
+    world = World(neon, tmp_path, TUE)
+    world.route("7", ["S", "A", "B"])
+    world.route("8", ["A", "S", "B"])
+    for service in ("7", "8"):
+        world.daily(service, hm(8, 5), gps=False, destination="B")
+    world.pack()
+    waits = waits_at_8(world)
+    assert (waits["7"], waits["8"]) == (5, None)
+    assert (world.wait("7")["days"], world.wait("7")["median_wait_min"]) == (19, 5)
+    assert (world.wait("8")["days"], world.wait("8")["days_no_gps"]) == (0, 19)
+    (service,) = load_services(neon, "S", world.dates[0], "7")
+    assert predict(service, TUE, hm(8), until=MON).scheduled
 
 
 def test_loop_ends_where_it_starts(neon, tmp_path):

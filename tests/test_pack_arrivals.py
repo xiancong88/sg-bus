@@ -55,6 +55,17 @@ def test_pack_events_keeps_buses_without_gps_apart():
     assert packed == {"92": ([8 * 900], [9 * 900]), "7": ([], [9 * 900])}
 
 
+def test_buses_without_gps_keep_their_scheduled_time():
+    t = ts(DAY, 8, 0)
+    rows = [
+        ("S", "92", "END", 1, t, t + 62, t + 83, 0),  # LTA lists it for over a minute after it's due
+        ("S", "92", "END", 1, t + 600, t + 560, t + 580, 0),  # missing from one response...
+        ("S", "92", "END", 1, t + 600, t + 662, t + 683, 0),  # ...and back in the next
+    ]
+    ((*_, gps, no_gps),) = pack_events(rows, DAY, {})
+    assert (gps, no_gps) == ([], [7200, 7350])
+
+
 def test_pack_events_keeps_destinations_apart():
     rows = [arrival(ts(DAY, 8, 0)), arrival(ts(DAY, 8, 4), destination="OTHER"), arrival(ts(DAY, 8, 8), destination=None)]
     assert {r[4]: r[5] for r in pack_events(rows, DAY, {})} == {"END": [7200], "OTHER": [7260], "": [7320]}

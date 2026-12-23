@@ -168,6 +168,11 @@ def test_describe():
     assert lines[3:] == ["Not running then, or nothing known: 102B"]
 
 
+def test_describe_says_when_it_only_has_the_schedule():
+    lines = describe([service([hm(8, 12)], starts_here=True)], datetime(2026, 10, 26, 8, 0, tzinfo=SG), UNTIL)
+    assert lines[1].endswith("40 weekdays of scheduled times")
+
+
 def test_parse_time_is_singapore_time():
     assert parse_time("2026-12-28 08:00") == datetime(2026, 12, 28, 8, tzinfo=SG)
     assert parse_time("2026-12-28T00:00+00:00").hour == 8
