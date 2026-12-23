@@ -239,8 +239,10 @@ def load_services(conn: psycopg.Connection, stop: str, since: date, service_no: 
     ):
         (services[svc].tracked if monitored else services[svc].untracked).append(arrived_at)
 
+    # Only from `since`, like the arrivals: before it we'd seem to have watched and seen no bus
     coverage = conn.execute(
-        "SELECT extract(epoch FROM covered_from)::float, extract(epoch FROM covered_to)::float FROM poller_coverage"
+        "SELECT extract(epoch FROM greatest(covered_from, %(since)s))::float, extract(epoch FROM covered_to)::float"
+        " FROM poller_coverage"
         " WHERE covered_to >= %(since)s AND (stop_codes IS NULL OR %(stop)s = ANY (stop_codes))", params,
     ).fetchall()
     holidays = {h for (h,) in conn.execute("SELECT holiday FROM public_holidays")}

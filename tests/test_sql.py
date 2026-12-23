@@ -28,6 +28,7 @@ class World:
         self.local = local_store.connect(tmp_path / "poller.sqlite3")
         self.end = sg_midnight(today) + hm(4, 30) * MINUTE
         self.dates = [today - timedelta(days=n) for n in range(days, -1, -1)]
+        self.stop_codes = None  # as for poller.py --stops
         self.cycles = {}  # ended_at -> (ok, failed)
         for d in self.dates:
             for m in range(24 * 60):
@@ -63,8 +64,8 @@ class World:
 
     def pack(self):
         self.local.executemany(
-            "INSERT INTO poller_cycles VALUES (?, ?, ?, NULL)",
-            [(t, *c) for t, c in self.cycles.items() if t < self.end],
+            "INSERT INTO poller_cycles VALUES (?, ?, ?, ?)",
+            [(t, *c, self.stop_codes) for t, c in self.cycles.items() if t < self.end],
         )
         self.local.commit()
         pack_arrivals.pack(self.neon, self.local, self.today)
@@ -287,6 +288,21 @@ def test_load_services_agrees_with_typical_wait(neon, tmp_path):
                 assert median(min(w, 60) for w in waits) == pytest.approx(expected["median_wait_min"], abs=0.06)
                 checked += 1
     assert checked == 16  # all but N on Sundays, when it doesn't run
+
+
+@pytest.mark.parametrize("stop_codes, days", [("S,T", 19), ("T,U", 0)])
+def test_history_from_a_few_stops(neon, tmp_path, stop_codes, days):
+    # poller.py --stops only vouches for the stops it was given
+    from predict import load_services, predict
+
+    world = World(neon, tmp_path, TUE)
+    world.stop_codes = stop_codes
+    world.service_92()
+    world.pack()
+    assert world.wait()["days"] == days
+    (service,) = load_services(neon, "S", TUE - timedelta(days=28), "92")
+    prediction = predict(service, TUE, hm(8), until=MON)
+    assert (prediction.days if prediction else 0) == days
 
 
 def test_load_services_reads_frequencies_and_directions(neon):
