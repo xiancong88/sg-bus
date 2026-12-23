@@ -20,7 +20,7 @@ The poller only makes outbound requests, so no ingress rules are needed.
 ```bash
 ssh ubuntu@<vm-ip>
 sudo apt update && sudo apt install -y python3-venv git
-git clone https://github.com/<you>/sg-bus-history.git && cd sg-bus-history
+git clone https://github.com/xiancong88/sg-bus.git sg-bus-history && cd sg-bus-history
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env && chmod 600 .env && nano .env    # LTA key and Neon connection string
 ```
