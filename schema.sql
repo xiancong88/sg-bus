@@ -117,11 +117,13 @@ FROM bus_routes r,
 
 -- Which direction of p_service a bus at p_stop is running, from the destination LTA gives
 -- for it. A short trip that ends early is matched to the direction that goes on to there.
--- NULL if that doesn't settle it, as at the terminus of two loops that share it.
+-- Some destinations aren't on the listed route at all; then it's the only direction that can
+-- be boarded here, as LTA doesn't list buses that finish at the stop. NULL if that doesn't
+-- settle it, as at the terminus of two loops that share it.
 CREATE OR REPLACE FUNCTION direction_of(p_stop text, p_service text, p_destination text)
 RETURNS smallint LANGUAGE sql STABLE AS $$
     WITH candidates AS (
-        SELECT p.direction,
+        SELECT p.direction, p.ends_here,
                CASE WHEN p.destination_code = p_destination THEN 1
                     WHEN EXISTS (SELECT 1 FROM bus_routes r
                                  WHERE r.service_no = p_service AND r.direction = p.direction
@@ -134,6 +136,7 @@ RETURNS smallint LANGUAGE sql STABLE AS $$
     FROM candidates
     WHERE (SELECT count(DISTINCT direction) FROM candidates) = 1  -- only one it can be
        OR match = (SELECT min(match) FROM candidates)
+       OR (NOT ends_here AND NOT EXISTS (SELECT 1 FROM candidates WHERE match IS NOT NULL))
 $$;
 
 -- Each service's first and last bus at each stop by day type, in minutes after midnight of

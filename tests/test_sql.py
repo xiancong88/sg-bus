@@ -452,6 +452,14 @@ def test_direction_of(neon, tmp_path, destination, direction):
     assert neon.execute(find, ("TWINS", "S")).fetchone()[0] is None
 
 
+def test_direction_at_an_interchange_when_the_destination_is_off_the_route(neon, tmp_path):
+    # As LTA does for 107M at Hougang: 02099 isn't among its stops
+    world = World(neon, tmp_path, TUE)
+    world.route("107M", ["FAR", "S"], ["S", "FAR"])
+    find = "SELECT direction_of('S', '107M', %s)"
+    assert [neon.execute(find, (d,)).fetchone()[0] for d in ("02099", "FAR", "S")] == [2, 2, 1]
+
+
 def test_upgrading_a_table_without_destinations(neon):
     from conftest import SCHEMA
 

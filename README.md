@@ -252,8 +252,12 @@ Then run `daily.py` to create the new tables.
 - **If every stop you poll has the same gap in service** (say, only peak-hour services), the
   gap looks like an outage: it's left out of the history, with the last bus before it.
 - **Coverage is for the poller as a whole,** not per stop: it doesn't notice one stop failing.
+- **There's no history to be had at a service's first stop.** LTA only gives timetable times
+  there, never GPS, so predictions at the interchange where a service starts can only use its
+  published frequency. At the second stop about half the buses have GPS when they arrive,
+  from the third nearly all (sampled live, one weekday evening in December 2026).
 - **Directions and loops rely on what LTA says about each bus:** its destination for the
-  direction, and its visit number for which pass of a loop it's on. Check a few with `--raw`.
+  direction, and its visit number for which pass of a loop it's on.
   Services 358 and 382 run two loops from one terminus, with the same destination both ways,
   so where both call their predictions only have LTA's frequency to go on.
 - **Restarts:** tracker state is in memory, so the first poll of each stop after a restart
