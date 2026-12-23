@@ -255,9 +255,10 @@ Then run `daily.py` to create the new tables.
 - **Coverage is for the poller as a whole,** not per stop: it doesn't notice one stop failing.
 - **At a service's first stop the history is of scheduled times,** marked "of scheduled times"
   in predictions. LTA has no GPS there, so a bus that left late or never ran doesn't show.
-  In a first short live check, 7 of 9 buses were out of the interchange 1 to 2 minutes after
-  their time, and one took 3.5. `backtest.py` leaves these stops out, as there's nothing to
-  check them against.
+  In a live check at interchanges one evening, 26 of 27 buses left within 3 minutes of their
+  time, usually under a minute after it. But 6 left early, one by nearly 2 minutes, so be
+  there a little before. `backtest.py` leaves these stops out, as there's nothing to check
+  them against.
 - **The second stop has the thinnest history.** Only about half the buses there have GPS when
   they arrive; from the third stop nearly all do.
 - **Directions and loops rely on what LTA says about each bus:** its destination for the
