@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 
 import local_store
 from lta import LTADataMall, flatten_arrivals
-from tracker import ArrivalTracker
+from tracker import MAX_GAP, ArrivalTracker
 
 SG = ZoneInfo("Asia/Singapore")
 BUFFER_MINUTES = 30
@@ -41,13 +41,27 @@ TICK_SECONDS = 0.25  # scheduler resolution
 DAY_TYPES = ("wd", "sat", "sun")
 
 # During API maintenance every stop returns an empty response, which would otherwise read
-# as every listed bus having arrived. If, within one flush, at least this many stops (and
-# this share of polls of stops that had buses listed) go empty, treat it as an outage:
-# discard the arrivals those empties implied, and log the cycle as failed so the outage
-# doesn't count as coverage. At the end of the night stops empty out a few at a time, well
-# under the share. An outage that's already on when the first buses start (or the poller
-# does) empties nothing, so it's also one if no stop at all lists a bus while at least
-# this many are between their first and last bus.
+# as every listed bus having arrived. The timetable tells most of those apart: a stop that's
+# between its first bus and LAST_BUS_MARGIN before its last should list something. If it
+# doesn't, it's "dark": the empty response isn't believed and its last known buses are kept,
+# so a short outage is bridged by the next good poll.
+LAST_BUS_MARGIN = 15  # minutes; the last bus can be early, and then the stop is rightly empty
+# It's a blackout when more than this share of the stops that should list buses are dark.
+# With enough dark stops a smaller share will do: by the timetable at most 1% are ever
+# rightly empty then (only peak-hour services, in between).
+DARK_SHARE = 0.5
+DARK_SHARE_MANY = 0.2
+# Judged on each stop's latest poll in this long, which has to cover the slowest interval:
+# with a handful of stops, one flush may only include the one that's rightly empty
+DARK_WINDOW = timedelta(seconds=150)
+# A stop that's still dark after this long, with no blackout, is believed: its services have
+# a gap. As long as the tracker can compare across, so its last bus isn't lost.
+BELIEVE_DARK_AFTER = MAX_GAP
+
+# Near and after the last bus the timetable can't help. There, if within one flush at least
+# this many stops (and this share of polls of stops that had buses listed) go empty, it's
+# also an outage. At the end of the night they empty out a few at a time, well under the
+# share. Either way the arrivals those empties implied are discarded.
 OUTAGE_MIN_STOPS = 50
 OUTAGE_MIN_SHARE = 0.2
 # Once the stops are empty nothing is left to go empty, so an outage lasts until polls list
@@ -94,8 +108,9 @@ def _union(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(start, end) for start, end in merged]
 
 
-def load_windows(local: sqlite3.Connection, buffer: int = BUFFER_MINUTES) -> Windows:
-    """Per stop and day type, when any of its services run (first bus to last bus, plus buffer).
+def load_windows(local: sqlite3.Connection, before: int = BUFFER_MINUTES, after: int = BUFFER_MINUTES) -> Windows:
+    """Per stop and day type, when any of its services run: from `before` minutes before the
+    first bus to `after` minutes after the last (negative for before it).
 
     Services are kept as separate spans rather than one earliest-to-latest window: a
     late-night short trip (e.g. first 00:03, last 00:52) mustn't stretch a stop's
@@ -108,10 +123,11 @@ def load_windows(local: sqlite3.Connection, buffer: int = BUFFER_MINUTES) -> Win
         for dt, first, last in zip(DAY_TYPES, minutes[0::2], minutes[1::2]):
             if first is None or last is None:
                 continue  # service doesn't run on this day type
-            start, end = first - buffer, last + buffer
+            start, end = first - before, last + after
             if last < first:
                 end += 24 * 60  # last bus is after midnight
-            spans[dt].setdefault(stop, []).append((start, end))
+            if start <= end:
+                spans[dt].setdefault(stop, []).append((start, end))
     return {dt: {stop: _union(s) for stop, s in by_stop.items()} for dt, by_stop in spans.items()}
 
 
@@ -192,17 +208,23 @@ class Cycle:
     ended_at: float
     ok: int
     failed: int
-    # Arrivals implied by a stop going from buses listed to an empty response: real at the
-    # end of the night, false in an outage
+    dark: int  # polls that found a stop dark; failed in a blackout, otherwise fine
+    # Arrivals implied by a stop near its last bus going empty: real at the end of the
+    # night, false in an outage
     emptied_events: list[tuple]
-    outage: bool
     stalled: bool  # polls were running but none finished
+    blackout: bool = False
+    lost: bool = False  # an outage cost us arrivals, so coverage has to break here
 
     def row(self) -> tuple[float, int, int] | None:
         """(ended_at, stops_ok, stops_failed) for poller_cycles, or None if there's nothing to vouch for."""
-        if self.outage:
-            return (self.ended_at, 0, max(1, self.ok + self.failed))
-        return None if self.stalled else (self.ended_at, self.ok, self.failed)
+        if self.lost:
+            return (self.ended_at, 0, max(1, self.ok + self.failed + self.dark))
+        if self.stalled:
+            return None
+        if self.blackout:
+            return (self.ended_at, self.ok, self.failed + self.dark)
+        return (self.ended_at, self.ok + self.dark, self.failed)
 
 
 @dataclass
@@ -212,6 +234,7 @@ class Drained:
     cycles: list[tuple[float, int, int]]
     ok: int
     failed: int
+    dark: int
     in_flight: int  # polls still running
     first_error: str | None
 
@@ -228,7 +251,10 @@ class Poller:
         self.held: Cycle | None = None  # the previous flush, awaiting this one's verdict
         self.in_outage = False
         self.normal_share = 0.0  # share of polls that listed buses in the last normal flush
-        self.stops_in_service = 0  # by the timetable, between first and last bus; set by run()
+        self.should_list: set[str] = set()  # stops with buses due by the timetable; set by run()
+        self.expected: dict[str, datetime] = {}  # those we've polled -> last time
+        self.dark: dict[str, datetime] = {}  # of those, ones listing none -> since when
+        self.believed_empty: set[str] = set()  # dark for so long that it must be true
         self._reset()
 
     def _reset(self) -> None:
@@ -238,7 +264,7 @@ class Poller:
         self.emptied_stops = 0
         self.had_buses = 0  # polls of stops whose previous poll listed buses
         self.listed = 0  # polls that listed buses
-        self.ok = self.failed = 0
+        self.ok = self.failed = self.dark_polls = 0
         self.first_error: str | None = None
 
     def claim(self, stop: str) -> bool:
@@ -270,13 +296,22 @@ class Poller:
         # part would look like those buses had arrived
         rows = flatten_arrivals(stop, services, polled_at)
         with self.lock:
+            if rows:
+                self.believed_empty.discard(stop)
+            if stop in self.should_list and stop not in self.believed_empty:
+                self.expected[stop] = polled_at
+                if not rows:
+                    self.dark.setdefault(stop, polled_at)
+                    self.dark_polls += 1
+                    return
+            else:
+                self.expected.pop(stop, None)
+            self.dark.pop(stop, None)
             had_buses = self.tracker.has_buses(stop)
             self.had_buses += had_buses
             self.listed += bool(rows)
             emptied = had_buses and not rows
-            events = [
-                tuple(_local_value(e[c]) for c in EVENT_COLUMNS) for e in self.tracker.update(stop, rows, polled_at)
-            ]
+            events = self._arrivals(stop, rows, polled_at)
             if emptied:
                 self.emptied_stops += 1
                 self.emptied_events.extend(events)
@@ -286,16 +321,40 @@ class Poller:
                 self.snapshots.extend(tuple(_local_value(r[c]) for c in SNAPSHOT_COLUMNS) for r in rows)
             self.ok += 1
 
+    def _arrivals(self, stop: str, rows: list[dict], polled_at: datetime) -> list[tuple]:
+        return [tuple(_local_value(e[c]) for c in EVENT_COLUMNS) for e in self.tracker.update(stop, rows, polled_at)]
+
+    def _check_blackout(self) -> bool:
+        """Whether too many of the stops that should list buses are dark for it to be true."""
+        since = datetime.now(timezone.utc) - DARK_WINDOW
+        recent = [stop for stop, polled_at in self.expected.items() if polled_at >= since]
+        dark = sum(stop in self.dark for stop in recent)
+        share = DARK_SHARE_MANY if dark >= OUTAGE_MIN_STOPS else DARK_SHARE
+        if dark <= share * len(recent):
+            return False
+        log.warning("%d of %d stops that should have buses list none; treating as an API outage", dark, len(recent))
+        return True
+
+    def _believe_dark(self) -> list[tuple]:
+        """Accept that stops which have been dark for long enough are empty, and return their last arrivals."""
+        now, events = datetime.now(timezone.utc), []
+        for stop, since in list(self.dark.items()):
+            if now - since >= BELIEVE_DARK_AFTER:
+                events += self._arrivals(stop, [], since)
+                self.believed_empty.add(stop)
+                self.expected.pop(stop, None)
+                del self.dark[stop]
+        return events
+
     def _check_outage(self) -> bool:
-        """Whether the API was returning empty responses for everything during this flush."""
+        """Whether so many stops near their last bus went empty at once that it can't be true."""
         if self.in_outage:
             # The flush in which it recovers still counts: its first polls may have been empty
             if self.listed and self.listed >= OUTAGE_OVER_SHARE * self.normal_share * self.ok:
                 self.in_outage = False
                 log.warning("API outage over: stops are listing buses again")
             return True
-        all_empty = not self.listed and min(self.ok, self.stops_in_service) >= OUTAGE_MIN_STOPS
-        if all_empty or self.emptied_stops >= max(OUTAGE_MIN_STOPS, OUTAGE_MIN_SHARE * self.had_buses):
+        if self.emptied_stops >= max(OUTAGE_MIN_STOPS, OUTAGE_MIN_SHARE * self.had_buses):
             self.in_outage = True
             log.warning(
                 "%d of %d polls returned no buses, %d of them just emptied; treating as an API outage",
@@ -314,23 +373,30 @@ class Poller:
         be recognised until the next one. `final` releases everything, for shutdown.
         """
         with self.lock:
-            outage = self._check_outage()
-            stalled = bool(self.in_flight) and not (self.ok or self.failed)
-            current = Cycle(time.time(), self.ok, self.failed, self.emptied_events, outage, stalled)
-            if self.held and outage:
-                self.held.outage = True
-            released = [c for c in (self.held, current if final else None) if c]
+            blackout, outage = self._check_blackout(), self._check_outage()
+            stalled = bool(self.in_flight) and not (self.ok or self.failed or self.dark_polls)
+            current = Cycle(time.time(), self.ok, self.failed, self.dark_polls, self.emptied_events, stalled)
+            pending = [c for c in (self.held, current) if c]
+            if blackout or outage:
+                for cycle in pending:
+                    cycle.blackout = True
+                    cycle.lost = cycle.lost or outage or bool(cycle.emptied_events)
+                # The outage explains the dark stops, so start their clocks again
+                self.dark = dict.fromkeys(self.dark, datetime.now(timezone.utc))
+                events = self.events
+            else:
+                events = self.events + self._believe_dark()
+            released = pending if final else pending[:-1]
             self.held = None if final else current
 
-            events = self.events
             for cycle in released:
-                if not cycle.outage:
+                if not cycle.lost:
                     events = events + cycle.emptied_events
                 elif cycle.emptied_events:
                     log.warning("discarded %d arrivals implied by the outage", len(cycle.emptied_events))
             drained = Drained(
                 events, self.snapshots, [row for c in released if (row := c.row())],
-                self.ok, self.failed, len(self.in_flight), self.first_error,
+                self.ok, self.failed, self.dark_polls, len(self.in_flight), self.first_error,
             )
             self._reset()
         return drained
@@ -381,13 +447,17 @@ def run(local: sqlite3.Connection, fixed_stops: list[str] | None, keep_raw: bool
             writer.write("arrival_snapshots", SNAPSHOT_COLUMNS, d.snapshots)
         # Records that we were looking, so analysis can tell "no bus came" from a gap in polling
         writer.write("poller_cycles", CYCLE_COLUMNS, [(*cycle, stop_codes) for cycle in d.cycles])
-        log.info("%d polls, %d failed, %d arrivals, %d still running", d.ok, d.failed, len(d.events), d.in_flight)
+        polls = d.ok + d.failed + d.dark
+        log.info(
+            "%d polls, %d failed, %d empty for no reason, %d arrivals, %d still running",
+            polls, d.failed, d.dark, len(d.events), d.in_flight,
+        )
         if d.first_error:
             log.warning("first failure: %s", d.first_error)
-        return d.ok + d.failed
+        return polls
 
     windows: Windows = {dt: {} for dt in DAY_TYPES}
-    service_windows = windows  # without the buffer
+    listing_windows = windows  # when each stop should list buses
     ridership = Ridership([])
     loaded_hour = None
     calls_today, calls_date = 0, datetime.now(SG).date()
@@ -407,9 +477,12 @@ def run(local: sqlite3.Connection, fixed_stops: list[str] | None, keep_raw: bool
             hour = now.replace(minute=0, second=0, microsecond=0)
             if hour != loaded_hour:
                 windows, ridership = load_windows(local), Ridership.load(local)
-                service_windows = load_windows(local, buffer=0)
-                if not fixed_stops and not any(windows.values()):
-                    log.warning("no timetable in the local cache; run daily.py first")
+                listing_windows = load_windows(local, before=0, after=-LAST_BUS_MARGIN)
+                if not any(windows.values()):
+                    log.warning(
+                        "no timetable in the local cache; run daily.py first%s",
+                        ". Until then an API outage will look like buses arriving" if fixed_stops else "",
+                    )
                 if not ridership.stops and not intervals.fixed:
                     log.warning("no ridership in the local cache; polling every stop every %ds", intervals.normal)
                 loaded_hour = hour
@@ -419,8 +492,7 @@ def run(local: sqlite3.Connection, fixed_stops: list[str] | None, keep_raw: bool
             if minute != planned_minute:
                 stops = fixed_stops or active_stops(windows, now)
                 interval_of = {s: ridership.interval(s, now, intervals) for s in stops}
-                if not fixed_stops:
-                    poller.stops_in_service = len(active_stops(service_windows, now))
+                poller.should_list = set(active_stops(listing_windows, now))
                 for s in list(due):
                     if s not in interval_of:
                         del due[s]

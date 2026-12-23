@@ -40,9 +40,11 @@ daily.py         │  arrivals, coverage ───────┼── pack ─
   service. Each poll's list is lined up with the previous one; buses missing from the front
   have passed. The arrival time is LTA's last prediction, clamped to between the two polls.
 - **API outages:** during maintenance the API returns nothing for every stop, which would
-  read as every bus arriving. When many stops go empty at once, or none list a bus while
-  the timetable says dozens should, those arrivals are discarded and the cycles are logged
-  as failed until stops list buses again.
+  read as every bus arriving. So a stop that should have buses by the timetable isn't
+  believed when it lists none: its last known buses are kept, and a gap of up to 5 minutes
+  is bridged by the next good poll. When over half of those stops list none, it's an outage,
+  whether you poll 5 stops or 5,000, and that time doesn't count as covered. A stop that
+  stays empty for 5 minutes while the others are fine is believed.
 - **Coverage:** every poll cycle is logged, and packed into Neon as periods of continuous
   polling, so analysis can tell "no bus came" from "the poller or the API was down".
 - **Buses without live GPS** are kept, but apart: one was due, but its time is only the
@@ -72,6 +74,7 @@ python poller.py --dry-run
 ```bash
 python poller.py                                          # every stop, on the timetable
 python poller.py --stops 11361,11369 --raw --interval 20  # a few stops, keeping raw API rows
+                                                          # (run daily.py first, for the timetable)
 python poller.py --dry-run                                # today's API call budget
 python daily.py                                           # the daily job (systemd timer on the VM)
 ```
@@ -233,8 +236,11 @@ Then run `daily.py` to create the new tables.
 - **Arrival inference is an estimate.** A bus missing from one response by glitch can be
   counted as an arrival, and buses under a minute apart can be confused. Validate with
   `--raw` on a few stops before trusting it.
-- **Outages can be missed when polling under 50 stops** (`--stops`), as there are too few to
-  tell one from the last buses of the night, or when they last only a few seconds.
+- **Outages around the last bus can be missed when polling under 50 stops** (`--stops`). From
+  15 minutes before a stop's last bus, an outage and the end of the night look the same, so
+  the last bus can be recorded up to 2 minutes early.
+- **If every stop you poll has the same gap in service** (say, only peak-hour services), the
+  gap looks like an outage: it's left out of the history, with the last bus before it.
 - **Coverage is for the poller as a whole,** not per stop: it doesn't notice one stop failing.
 - **Directions are mixed** where a service calls at the same stop both ways, mostly at
   interchanges: `daily_arrivals` doesn't keep the destination.

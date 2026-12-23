@@ -1,7 +1,8 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
+import poller as poller_module
 from poller import SG, Intervals, Poller, Ridership, _union, active_stops, day_type
 
 # Minutes after midnight. "A" runs 05:00-23:30 on weekdays; "N" is a night service
@@ -157,18 +158,151 @@ def test_outage_is_logged_as_failed_until_stops_list_buses_again():
     assert len(f.events) == 20
 
 
-def test_outage_already_on_when_service_starts():
-    f = Flushes(200)
-    f.poller.stops_in_service = 0
-    f.flush(empty=f.stops)  # half an hour before the first buses: nothing to list is normal
-    f.flush(empty=f.stops)
-    f.poller.stops_in_service = 150
-    f.flush(empty=f.stops)
-    f.flush(empty=f.stops)
-    f.flush(listed=f.stops)
-    f.flush(listed=f.stops, final=True)
-    good, out = (200, 0), (0, 200)
-    assert f.cycles == [good, out, out, out, out, good]
+# ---- Outages by the timetable: stops that should list buses but don't ----
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Moves the poller's clock: clock(60) is a minute later."""
+    now = [datetime(2026, 10, 26, 6, 0, tzinfo=timezone.utc)]
+
+    class FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now[0].astimezone(tz)
+
+    def advance(seconds: float) -> datetime:
+        now[0] += timedelta(seconds=seconds)
+        return now[0]
+
+    monkeypatch.setattr(poller_module, "datetime", FakeDatetime)
+    return advance
+
+
+class Minutes(Flushes):
+    """Flushes a minute apart. Every stop's next bus is due `due` minutes after the start."""
+
+    def __init__(self, n_stops: int, clock, due: float = 1):
+        super().__init__(n_stops)
+        self.clock = clock
+        self.start = clock(0)
+        self.due = due
+        self.poller.should_list = set(self.stops)
+
+    def minute(self, empty=(), only=None, due=None, final=False):
+        self.clock(60)
+        eta = (self.start + timedelta(minutes=due or self.due)).isoformat()
+        polled = self.stops if only is None else only
+        poll_all(self.poller, self.client, [s for s in polled if s not in empty], arrival_response(eta))
+        poll_all(self.poller, self.client, [s for s in polled if s in empty], [])
+        self.flush(final=final)
+
+
+@pytest.mark.parametrize("n_stops", [1, 2, 5, 30, 200])
+def test_outage_never_looks_like_arrivals(clock, n_stops):
+    m = Minutes(n_stops, clock, due=2)
+    m.minute()
+    for _ in range(20):
+        m.minute(empty=m.stops)
+    for _ in range(3):
+        m.minute(due=30)
+    m.flush(final=True)
+    assert m.events == []
+    good, out = (n_stops, 0), (0, n_stops)
+    assert m.cycles == [good, *[out] * 20, good, good, good, (0, 0)]
+
+
+@pytest.mark.parametrize("n_stops", [1, 5, 200])
+def test_short_outage_is_bridged(clock, n_stops):
+    # The buses due at minute 2 pass during a 2-minute outage. The next good poll shows it
+    m = Minutes(n_stops, clock, due=2)
+    m.minute()
+    m.minute(empty=m.stops)
+    m.minute(empty=m.stops)
+    assert m.events == []
+    m.minute(due=12)
+    m.flush(final=True)
+    assert len(m.events) == n_stops
+
+
+def test_one_stop_with_an_empty_response_is_not_an_arrival_or_an_outage(clock):
+    m = Minutes(5, clock, due=2)
+    m.minute()
+    m.minute(empty=m.stops[:1])
+    m.minute()
+    m.flush(final=True)
+    assert m.events == []
+    assert m.cycles == [(5, 0), (5, 0), (5, 0), (0, 0)]
+
+
+def test_a_real_gap_in_service_is_believed(clock):
+    # One stop's peak-hour services end while the others carry on: its last bus counts
+    m = Minutes(5, clock, due=2)
+    m.minute()
+    for n in range(10):
+        m.minute(empty=m.stops[:1], due=30)
+    m.flush(final=True)
+    # All five stops' buses passed at minute 2, including the one that then listed nothing
+    assert sorted(e[0] for e in m.events) == m.stops
+    # and polling counted as fine throughout
+    assert m.cycles == [(5, 0)] * 11 + [(0, 0)]
+
+
+def test_a_quiet_stop_polled_alone_is_not_an_outage(clock):
+    # Polled every 2 minutes, the stops of a small list take turns. The first is rightly empty
+    m = Minutes(3, clock, due=60)
+    for _ in range(6):
+        m.minute(only=m.stops[1:])
+        m.minute(only=m.stops[:1], empty=m.stops[:1])
+    m.flush(final=True)
+    assert all(failed == 0 for _, failed in m.cycles)
+    assert m.stops[0] in m.poller.believed_empty
+
+
+def test_long_outage_does_not_make_gaps_believable(clock):
+    # Straight after an outage, stops not polled again yet still look empty. That's no reason
+    # to believe they are
+    m = Minutes(5, clock, due=2)
+    m.minute()
+    for _ in range(8):  # longer than BELIEVE_DARK_AFTER
+        m.minute(empty=m.stops)
+    m.minute(only=m.stops[1:], due=30)
+    m.minute(only=m.stops[1:], due=30)
+    assert m.stops[0] not in {e[0] for e in m.events}
+    assert m.stops[0] not in m.poller.believed_empty
+
+
+def test_after_the_last_bus_empty_is_normal(clock):
+    # All stops of a small list on one route, past the point where the timetable can tell
+    m = Minutes(5, clock, due=2)
+    m.minute()
+    m.poller.should_list = set()
+    m.minute(empty=m.stops)
+    m.flush(final=True)
+    assert len(m.events) == 5
+
+
+def test_outage_discards_last_buses_elsewhere(clock):
+    # 3 of 10 stops are near their last bus, so only the others show it's an outage
+    m = Minutes(10, clock, due=2)
+    m.poller.should_list = set(m.stops[3:])
+    m.minute()
+    m.minute(empty=m.stops)
+    m.minute(empty=m.stops)
+    m.flush(final=True)
+    assert m.events == []
+    assert (0, 10) in m.cycles
+
+
+def test_outage_already_on_when_service_starts(clock):
+    m = Minutes(200, clock, due=60)
+    m.poller.should_list = set()
+    m.minute(empty=m.stops)  # half an hour before the first buses: nothing to list is normal
+    m.poller.should_list = set(m.stops[:150])
+    m.minute(empty=m.stops)
+    m.minute(empty=m.stops)
+    m.minute()
+    m.flush(final=True)
+    assert m.cycles == [(200, 0), (50, 150), (50, 150), (200, 0), (0, 0)]
 
 
 def test_cycle_where_polls_hang_is_not_logged():

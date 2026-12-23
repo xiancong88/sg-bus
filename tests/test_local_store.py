@@ -17,6 +17,21 @@ def test_caches_feed_the_poller(tmp_path):
     assert Ridership.load(local).tap_ins == {("WEEKDAY", 8, "S"): 120.0}
 
 
+def test_windows_when_stops_should_list_buses(tmp_path):
+    local = local_store.connect(tmp_path / "poller.sqlite3")
+    local_store.replace_caches(
+        local,
+        [
+            ("S", 330, 20, None, None, None, None),  # last bus 00:20
+            ("S", 15, 30, None, None, None, None),  # a late trip as long as the margin
+            ("T", 400, 410, None, None, None, None),  # too short to tell
+        ],
+        [],
+    )
+    windows = load_windows(local, before=0, after=-15)
+    assert windows["wd"] == {"S": [(15, 15), (330, 1445)]}
+
+
 def test_empty_refresh_keeps_existing_cache(tmp_path):
     local = local_store.connect(tmp_path / "poller.sqlite3")
     local_store.replace_caches(local, [("S", 330, 1410, None, None, None, None)], [("WEEKDAY", 8, "S", 1.0)])
