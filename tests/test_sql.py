@@ -245,3 +245,74 @@ def test_service_day_cutoffs(neon, first, last, cutoff):
         " VALUES ('1', 1, 1, 'S', %s, %s)", (first, last),
     )
     assert neon.execute("SELECT cutoff_min FROM service_day_cutoffs").fetchone()[0] == cutoff
+
+
+# ---- predict.py on the packed history ----
+
+def test_load_services_agrees_with_typical_wait(neon, tmp_path):
+    """The waits predict.py works from are the ones typical_wait counts, on untidy data."""
+    import math
+    import random
+    from statistics import median
+
+    from predict import load_services
+
+    rng = random.Random(3)
+    world = World(neon, tmp_path, TUE)
+    for d in world.dates:
+        for minute in range(hm(5, 30), hm(23, 31), 12):
+            if rng.random() > 0.15:
+                world.bus(d, minute + rng.uniform(-3, 5), gps=rng.random() > 0.1)
+        if d.isoweekday() != 7:
+            for minute in range(hm(22), hm(26), 20):
+                world.bus(d, minute + rng.uniform(0, 5), service="N")
+        start = rng.randrange(hm(5), hm(22))
+        world.lose(d, start, start + rng.randrange(20), rng.choice([None, (0, 5000)]))
+    world.pack()
+
+    services = {s.service_no: s for s in load_services(neon, "S", TUE - timedelta(days=30))}
+    assert set(services) == {"92", "N"}
+    checked = 0
+    for service_no, at, minute in [
+        ("92", "08:00", hm(8)), ("92", "13:37", hm(13, 37)), ("92", "18:00", hm(18)), ("92", "23:10", hm(23, 10)),
+        ("N", "22:30", hm(22, 30)), ("N", "00:30", hm(24, 30)),
+    ]:
+        for day_type in ("wd", "sat", "sun"):
+            s = services[service_no]
+            expected = world.wait(service_no, at, day_type)
+            days = [d for n in range(1, 29) if s.day_type(d := TUE - timedelta(days=n)) == day_type and s.runs(day_type, minute)]
+            waits = [w for d in days if (w := s.wait_on(d, minute)) is not None]
+            assert (len(waits), waits.count(math.inf)) == (expected["days"], expected["days_no_bus"])
+            if waits:
+                assert median(min(w, 60) for w in waits) == pytest.approx(expected["median_wait_min"], abs=0.06)
+                checked += 1
+    assert checked == 16  # all but N on Sundays, when it doesn't run
+
+
+def test_load_services_reads_frequencies_and_directions(neon):
+    from predict import load_services
+
+    neon.execute(
+        "INSERT INTO bus_routes (service_no, direction, stop_sequence, bus_stop_code, wd_first_bus, wd_last_bus) VALUES"
+        " ('7', 1, 1, 'S', '05:30', '23:30'), ('7', 2, 40, 'S', '06:30', '00:20'), ('8', 1, 1, 'S', '06:00', '23:00'),"
+        " ('9', 1, 1, 'OTHER', '06:00', '23:00')"
+    )
+    neon.execute(
+        "INSERT INTO bus_services (service_no, direction, am_peak_freq, am_offpeak_freq, pm_peak_freq, pm_offpeak_freq)"
+        " VALUES ('7', 1, '08-12', '10-14', '08-10', '15'), ('7', 2, '06-08', '10-14', '08-10', '-')"
+    )
+    services = {s.service_no: s for s in load_services(neon, "S", MON)}
+    assert set(services) == {"7", "8"}
+    assert sorted(services["7"].times["wd"]) == [(330, 1410), (390, 1460)]
+    assert (services["7"].headway(hm(8)), services["7"].headway(hm(20))) == (7, 15)
+    assert services["8"].headway(hm(8)) is None
+    assert [s.service_no for s in load_services(neon, "S", MON, "8")] == ["8"]
+    assert load_services(neon, "S", MON, "NOPE") == []
+
+
+def test_public_holidays_are_loaded(neon):
+    holidays = {d for (d,) in neon.execute("SELECT holiday FROM public_holidays")}
+    assert date(2026, 12, 25) in holidays
+    # A holiday on a Sunday gives the Monday off, unless that's a holiday already
+    for d in holidays:
+        assert d.isoweekday() != 7 or d + timedelta(days=1) in holidays
