@@ -26,7 +26,7 @@ def service(arrivals=(), untracked=(), days=56, times=((330, 1410),), freq=None,
         return sorted(sg_midnight(d) + m * 60 for d in dates for m in minutes)
 
     return Service(
-        "92", {k: list(times) for k in ("wd", "sat", "sun")}, cutoff_min=150, frequencies=[freq] if freq else [],
+        "92", {k: list(times) for k in ("wd", "sat", "sun")}, cutoff_min=150, frequency=freq,
         tracked=stamps(arrivals), untracked=stamps(untracked), coverage=coverage, **kwargs,
     )
 
@@ -158,17 +158,14 @@ def test_after_midnight_belongs_to_the_evening_before():
 def test_describe():
     at = datetime(2026, 10, 26, 8, 0, tzinfo=SG)
     history = service([hm(8, 12)])
-    both_ways = service(freq=EVERY_10, coverage=[])
-    both_ways.service_no, both_ways.frequencies = "7", [EVERY_10, EVERY_10]
+    no_history = service(freq=EVERY_10, coverage=[])
+    no_history.name = "7"
     morning_only = service(times=[(330, 400)])
-    morning_only.service_no = "102B"
-    lines = describe([history, both_ways, morning_only], at, UNTIL)
+    morning_only.name = "102B"
+    lines = describe([history, no_history, morning_only], at, UNTIL)
     assert lines[1].split() == "7 08:05 5 min 08:01 to 08:09 no history, only LTA's every 10 min".split()
     assert lines[2].split() == "92 08:12 12 min 08:10 to 08:14 40 weekdays".split()
-    assert lines[3:] == [
-        "7: stops here in both directions; this is whichever comes first",
-        "Not running then, or nothing known: 102B",
-    ]
+    assert lines[3:] == ["Not running then, or nothing known: 102B"]
 
 
 def test_parse_time_is_singapore_time():

@@ -56,7 +56,7 @@ def trials(service: Service, days: list[date], every: int = 30) -> list[Trial]:
     for d in days:
         kind = service.day_type(d)
         spans = service.times.get(kind, [])
-        rng = random.Random(f"{service.service_no} {d}")  # the same moments on every run
+        rng = random.Random(f"{service.name} {d}")  # the same moments on every run
         for start in range(0, max((last for _, last in spans), default=0), every):
             minute = start + rng.randrange(every)
             headway = service.headway(minute)

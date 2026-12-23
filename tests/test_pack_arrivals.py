@@ -11,8 +11,8 @@ def ts(d: date, hh: int, mm: int, ss: int = 0) -> float:
     return datetime(d.year, d.month, d.day, hh, mm, ss, tzinfo=SG).timestamp()
 
 
-def arrival(t: float, stop="S", service="92", visit=1, monitored=1) -> tuple:
-    return (stop, service, visit, t, t - 20, t + 40, monitored)
+def arrival(t: float, stop="S", service="92", visit=1, monitored=1, destination="END") -> tuple:
+    return (stop, service, destination, visit, t, t - 20, t + 40, monitored)
 
 
 @pytest.mark.parametrize(
@@ -36,7 +36,7 @@ def test_pack_events_assigns_service_day_and_units():
         arrival(ts(nxt, 5, 30)),  # next day's: excluded
         arrival(ts(DAY, 8, 0), visit=2),
     ]
-    packed = {(r[0], r[1], r[2]): r[4] for r in pack_events(rows, DAY, {("S", "92"): 175})}
+    packed = {(r[0], r[1], r[2]): r[5] for r in pack_events(rows, DAY, {("S", "92"): 175})}
     assert packed[("S", "92", 1)] == [(5 * 3600 + 1800) // 4, (24 * 3600 + 1200) // 4]
     assert packed[("S", "92", 2)] == [8 * 3600 // 4]
     assert all(r[3] == DAY for r in pack_events(rows, DAY, {}))
@@ -45,14 +45,19 @@ def test_pack_events_assigns_service_day_and_units():
 def test_pack_events_clamps_estimate_to_poll_window():
     t = ts(DAY, 8, 0)
     # LTA's last prediction was 08:05 but the bus was gone by 08:01: it passed by then
-    (row,) = pack_events([("S", "92", 1, t + 300, t, t + 60, 1)], DAY, {})
-    assert row[4] == [round((t + 60 - sg_midnight(DAY)) / 4)]
+    (row,) = pack_events([("S", "92", "END", 1, t + 300, t, t + 60, 1)], DAY, {})
+    assert row[5] == [round((t + 60 - sg_midnight(DAY)) / 4)]
 
 
 def test_pack_events_keeps_buses_without_gps_apart():
     rows = [arrival(ts(DAY, 8, 0)), arrival(ts(DAY, 9, 0), monitored=0), arrival(ts(DAY, 9, 0), service="7", monitored=0)]
-    packed = {r[1]: r[4:] for r in pack_events(rows, DAY, {})}
+    packed = {r[1]: r[5:] for r in pack_events(rows, DAY, {})}
     assert packed == {"92": ([8 * 900], [9 * 900]), "7": ([], [9 * 900])}
+
+
+def test_pack_events_keeps_destinations_apart():
+    rows = [arrival(ts(DAY, 8, 0)), arrival(ts(DAY, 8, 4), destination="OTHER"), arrival(ts(DAY, 8, 8), destination=None)]
+    assert {r[4]: r[5] for r in pack_events(rows, DAY, {})} == {"END": [7200], "OTHER": [7260], "": [7320]}
 
 
 def test_coverage_runs_split_on_gaps_and_failures():

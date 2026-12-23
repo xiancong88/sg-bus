@@ -50,7 +50,7 @@ daily.py         │  arrivals, coverage ───────┼── pack ─
 - **Buses without live GPS** are kept, but apart: one was due, but its time is only the
   timetable's. They never count as a measured arrival or as a missing bus.
 - **Packing:** each finished service day becomes one row per stop and service, with arrival
-  times as 2-byte offsets (4-second resolution): about 3.6 bytes per arrival, ~9 MB a day,
+  times as 2-byte offsets (4-second resolution): about 4 bytes per arrival, ~9 MB a day,
   so ~100 days of history per GB; buses without GPS add to that. A service day ends halfway
   through the overnight gap between its last and first bus (02:55 for a 00:20 last bus), so
   late-night buses stay with their own day. Days are packed two days later; detail stays on
@@ -102,6 +102,10 @@ tenth. LTA's published frequency counts as two extra days, so it dominates when 
 little history and fades as history builds up. Within the next half hour, LTA's live arrival
 times are better.
 
+Buses that end their trip at the stop are left out, as you can't board them. A service that
+leaves in both directions gets a line for each, such as "131 to Bt Merah Int". Some loops
+pass the same stop twice: "11 (pass 1)" is the way out and "11 (pass 2)" the way back.
+
 **Check that it's worth using.** For a frequent service, history may not beat "half the gap
 between buses" from LTA's published frequency. `backtest.py` predicts recent days from only
 the history there was at the time, and says which was closer:
@@ -126,6 +130,10 @@ In Neon:
 -- from the days in the last 28 that the poller fully covered
 SELECT * FROM typical_wait('11361', '92', '08:00', 'wd');
 
+-- Where a service leaves in both directions that's the first bus either way. For one of them:
+SELECT direction, destination_code FROM stop_passes WHERE bus_stop_code = '14389' AND service_no = '123';
+SELECT * FROM typical_wait('14389', '123', '08:00', 'wd', p_direction => 1);
+
 -- After midnight is still the evening before's service: 00:15 on Saturday night is 'sat'
 SELECT * FROM typical_wait('11361', '92', '00:15', 'sat');
 
@@ -139,7 +147,8 @@ INSERT INTO public_holidays VALUES ('2028-12-25', 'Christmas Day');
 
 `typical_wait` returns `days` (how many days the answer is based on), `days_no_bus` (of
 those, how many had no bus within the hour), the median and 90th percentile wait, and
-`days_no_gps` (days left out because a bus without live GPS was due first). With `days` at 0
+`days_no_gps` (days left out because a bus without live GPS, or whose direction we can't
+tell, came first). With `days` at 0
 the waits are NULL: there's no history yet, or the timetable has no such service at that
 stop and time. Look at `days` before trusting the 90th percentile: four weeks has only
 four Saturdays.
@@ -209,7 +218,8 @@ To drop them, and pack again what's still on the VM (the last 14 days):
 TRUNCATE daily_arrivals, packed_days, poller_coverage;
 ```
 
-Then run `daily.py`. Outages before the upgrade stay in those 14 days, as they weren't logged.
+Then run `daily.py`. The same goes for days packed before destinations were kept: where a
+service calls at a stop in two directions, those days are left out. Outages before the upgrade stay in those 14 days, as they weren't logged.
 
 ## Upgrading from the version that wrote arrivals to Neon
 
@@ -242,7 +252,9 @@ Then run `daily.py` to create the new tables.
 - **If every stop you poll has the same gap in service** (say, only peak-hour services), the
   gap looks like an outage: it's left out of the history, with the last bus before it.
 - **Coverage is for the poller as a whole,** not per stop: it doesn't notice one stop failing.
-- **Directions are mixed** where a service calls at the same stop both ways, mostly at
-  interchanges: `daily_arrivals` doesn't keep the destination.
+- **Directions and loops rely on what LTA says about each bus:** its destination for the
+  direction, and its visit number for which pass of a loop it's on. Check a few with `--raw`.
+  Services 358 and 382 run two loops from one terminus, with the same destination both ways,
+  so where both call their predictions only have LTA's frequency to go on.
 - **Restarts:** tracker state is in memory, so the first poll of each stop after a restart
   records no arrivals.

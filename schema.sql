@@ -98,6 +98,44 @@ ON CONFLICT DO NOTHING;
 
 -- ---- Arrival history, packed by pack_arrivals.py from the poller's local store ----
 
+-- Each call of a service at a stop. Most stops have one per service. An interchange often
+-- has two: a direction that starts there and one that ends there. Some stops are served in
+-- both directions, and a loop can pass the same stop twice in one direction (visit_number,
+-- as LTA counts them). Buses on a call that `ends_here` can't be boarded.
+CREATE OR REPLACE VIEW stop_passes AS
+SELECT r.bus_stop_code, r.service_no, r.direction,
+       (row_number() OVER (PARTITION BY r.bus_stop_code, r.service_no, r.direction
+                           ORDER BY r.stop_sequence))::smallint AS visit_number,
+       r.stop_sequence,
+       terminus.bus_stop_code AS destination_code,
+       r.stop_sequence = terminus.stop_sequence AS ends_here,
+       r.wd_first_bus, r.wd_last_bus, r.sat_first_bus, r.sat_last_bus, r.sun_first_bus, r.sun_last_bus
+FROM bus_routes r,
+     LATERAL (SELECT t.bus_stop_code, t.stop_sequence FROM bus_routes t
+              WHERE t.service_no = r.service_no AND t.direction = r.direction
+              ORDER BY t.stop_sequence DESC LIMIT 1) terminus;
+
+-- Which direction of p_service a bus at p_stop is running, from the destination LTA gives
+-- for it. A short trip that ends early is matched to the direction that goes on to there.
+-- NULL if that doesn't settle it, as at the terminus of two loops that share it.
+CREATE OR REPLACE FUNCTION direction_of(p_stop text, p_service text, p_destination text)
+RETURNS smallint LANGUAGE sql STABLE AS $$
+    WITH candidates AS (
+        SELECT p.direction,
+               CASE WHEN p.destination_code = p_destination THEN 1
+                    WHEN EXISTS (SELECT 1 FROM bus_routes r
+                                 WHERE r.service_no = p_service AND r.direction = p.direction
+                                   AND r.stop_sequence > p.stop_sequence AND r.bus_stop_code = p_destination) THEN 2
+               END AS match  -- NULL: this direction doesn't go there
+        FROM stop_passes p
+        WHERE p.bus_stop_code = p_stop AND p.service_no = p_service
+    )
+    SELECT CASE WHEN count(DISTINCT direction) = 1 THEN min(direction) END
+    FROM candidates
+    WHERE (SELECT count(DISTINCT direction) FROM candidates) = 1  -- only one it can be
+       OR match = (SELECT min(match) FROM candidates)
+$$;
+
 -- Each service's first and last bus at each stop by day type, in minutes after midnight of
 -- the service day. A last bus earlier than the first is after midnight: 00:20 is 1460. When
 -- both are before 03:00 the whole trip is late at night (LTA lists several hundred, e.g.
@@ -106,15 +144,17 @@ CREATE OR REPLACE VIEW service_times AS
 WITH times AS (
     SELECT bus_stop_code, service_no, day_type,
            extract(epoch FROM f)::int / 60 + CASE WHEN greatest(f, l) < '03:00' THEN 1440 ELSE 0 END AS first_min,
-           extract(epoch FROM l)::int / 60 AS last_min
-    FROM bus_routes,
+           extract(epoch FROM l)::int / 60 AS last_min,
+           direction, visit_number, destination_code, ends_here
+    FROM stop_passes,
          LATERAL (VALUES ('wd', wd_first_bus, wd_last_bus),
                          ('sat', sat_first_bus, sat_last_bus),
                          ('sun', sun_first_bus, sun_last_bus)) v(day_type, f, l)
     WHERE f IS NOT NULL AND l IS NOT NULL
 )
 SELECT bus_stop_code, service_no, day_type, first_min,
-       last_min + CASE WHEN last_min < first_min THEN 1440 ELSE 0 END AS last_min
+       last_min + CASE WHEN last_min < first_min THEN 1440 ELSE 0 END AS last_min,
+       direction, visit_number, destination_code, ends_here
 FROM times;
 
 -- When a service day ends at a stop: halfway through the overnight gap between its last
@@ -130,21 +170,38 @@ SELECT bus_stop_code, service_no,
 FROM service_times
 GROUP BY 1, 2;
 
--- One row per stop, service, visit and service day: about 3 bytes per arrival.
+-- One row per stop, service, visit, destination and service day: about 3 bytes per arrival.
 CREATE TABLE IF NOT EXISTS daily_arrivals (
     bus_stop_code   text,
     service_no      text,
     visit_number    smallint,  -- 2 = second pass of a loop service
     service_date    date,
+    -- As LTA gave it; direction_of() makes a direction of it. '' if unknown
+    destination_code text NOT NULL DEFAULT '',
     -- Estimated arrival times in 4-second units after midnight (SG) of service_date, in
     -- order. smallint holds up to 36.4 hours: a 00:20 last bus is 21900 (87600 s / 4).
     arrival_offsets smallint[] NOT NULL,
     -- Buses listed without live GPS, in the same units. One was due, but the time is only
     -- the timetable's. NULL if there were none.
     unmonitored_offsets smallint[],
-    PRIMARY KEY (bus_stop_code, service_no, visit_number, service_date)
+    PRIMARY KEY (bus_stop_code, service_no, visit_number, service_date, destination_code)
 );
+-- Bring a table made by an earlier version up to date
 ALTER TABLE daily_arrivals ADD COLUMN IF NOT EXISTS unmonitored_offsets smallint[];
+ALTER TABLE daily_arrivals ADD COLUMN IF NOT EXISTS destination_code text NOT NULL DEFAULT '';
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+        WHERE i.indrelid = 'daily_arrivals'::regclass AND i.indisprimary AND a.attname = 'destination_code'
+    ) THEN
+        ALTER TABLE daily_arrivals DROP CONSTRAINT daily_arrivals_pkey;
+        ALTER TABLE daily_arrivals
+            ADD PRIMARY KEY (bus_stop_code, service_no, visit_number, service_date, destination_code);
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS packed_days (
     service_date date PRIMARY KEY,
@@ -176,23 +233,43 @@ RETURNS boolean LANGUAGE sql STABLE AS $$
 $$;
 
 -- Every packed arrival of p_service at p_stop in [p_from, p_to). `monitored` is false for
--- buses listed without live GPS, whose time is only the timetable's. History lags real time
--- by a couple of days: recent days are on the poller's machine until they're packed.
+-- buses listed without live GPS, whose time is only the timetable's. direction and
+-- visit_number say which of stop_passes it is; direction is NULL if we can't tell. History
+-- lags real time by a couple of days: recent days are on the poller's machine until they're
+-- packed.
 DROP FUNCTION IF EXISTS stop_history(text, text, timestamptz, timestamptz);  -- to allow new result columns
 CREATE FUNCTION stop_history(p_stop text, p_service text, p_from timestamptz, p_to timestamptz)
-RETURNS TABLE (arrived_at timestamptz, visit_number smallint, monitored boolean) LANGUAGE sql STABLE AS $$
-    SELECT a.arrived_at, a.visit_number, a.monitored
-    FROM (
-        SELECT (d.service_date::timestamp + make_interval(secs => 4 * o)) AT TIME ZONE 'Asia/Singapore' AS arrived_at,
-               d.visit_number,
-               v.monitored
-        FROM daily_arrivals d,
-             LATERAL (VALUES (d.arrival_offsets, true), (d.unmonitored_offsets, false)) v(offsets, monitored),
-             unnest(v.offsets) o
+RETURNS TABLE (
+    arrived_at timestamptz, visit_number smallint, monitored boolean, direction smallint, destination_code text
+) LANGUAGE sql STABLE AS $$
+    WITH packed AS (
+        SELECT * FROM daily_arrivals d
         WHERE d.bus_stop_code = p_stop
           AND d.service_no = p_service
           AND d.service_date BETWEEN (p_from AT TIME ZONE 'Asia/Singapore')::date - 1
                                  AND (p_to AT TIME ZONE 'Asia/Singapore')::date
+    ),
+    directions AS MATERIALIZED (
+        SELECT x.destination_code, direction_of(p_stop, p_service, x.destination_code) AS direction
+        FROM (SELECT DISTINCT p.destination_code FROM packed p) x
+    ),
+    calls AS MATERIALIZED (
+        SELECT s.direction, max(s.visit_number) AS visits
+        FROM stop_passes s WHERE s.bus_stop_code = p_stop AND s.service_no = p_service
+        GROUP BY 1
+    )
+    SELECT a.arrived_at, a.visit_number, a.monitored, a.direction, a.destination_code
+    FROM (
+        SELECT (p.service_date::timestamp + make_interval(secs => 4 * o)) AT TIME ZONE 'Asia/Singapore' AS arrived_at,
+               least(p.visit_number, c.visits) AS visit_number,
+               v.monitored,
+               d.direction,
+               p.destination_code
+        FROM packed p
+        JOIN directions d USING (destination_code)
+        LEFT JOIN calls c ON c.direction = d.direction,
+             LATERAL (VALUES (p.arrival_offsets, true), (p.unmonitored_offsets, false)) v(offsets, monitored),
+             unnest(v.offsets) o
     ) a
     WHERE a.arrived_at >= p_from AND a.arrived_at < p_to
 $$;
@@ -200,6 +277,9 @@ $$;
 -- If you reach p_stop at p_at (Singapore time) on a p_day_type day ('wd', 'sat' or 'sun';
 -- public holidays count as 'sun'), how long do you wait for p_service?
 --   SELECT * FROM typical_wait('11361', '92', '08:00', 'wd');
+--
+-- Buses that end at p_stop don't count. Where p_service leaves p_stop in both directions
+-- it's the first bus either way, unless you give p_direction (see stop_passes).
 --
 -- Days are service days: after midnight you're still on the evening before's service, so
 -- 00:15 with 'sat' is the night of Saturday to Sunday.
@@ -209,10 +289,11 @@ $$;
 -- p_service at p_stop between p_at and p_horizon later. A day when no bus came within
 -- p_horizon is in days_no_bus, and is a p_horizon wait in the percentiles. Left out:
 --   * days the poller didn't fully cover, or that aren't packed yet
---   * days_no_gps: a bus without live GPS was due before the first tracked one, so we can't
---     say how long the wait was
+--   * days_no_gps: a bus without live GPS was due before the first tracked one, or one whose
+--     direction isn't known came before it, so we can't say how long the wait was
 DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval);
 DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval, timestamptz);
+DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval, timestamptz, int);
 CREATE FUNCTION typical_wait(
     p_stop     text,
     p_service  text,
@@ -220,11 +301,18 @@ CREATE FUNCTION typical_wait(
     p_day_type text,
     p_days     int         DEFAULT 28,
     p_horizon  interval    DEFAULT '60 minutes',
-    p_as_of    timestamptz DEFAULT now()
+    p_as_of    timestamptz DEFAULT now(),
+    p_direction int        DEFAULT NULL
 )
 RETURNS TABLE (days int, days_no_bus int, median_wait_min numeric, p90_wait_min numeric, days_no_gps int)
 LANGUAGE sql STABLE AS $$
-    WITH at_time AS (
+    WITH passes AS MATERIALIZED (
+        SELECT s.direction, s.visit_number, s.day_type, s.first_min, s.last_min
+        FROM service_times s
+        WHERE s.bus_stop_code = p_stop AND s.service_no = p_service AND NOT s.ends_here
+          AND s.direction = coalesce(p_direction, s.direction)
+    ),
+    at_time AS (
         -- p_at as time since midnight of the service day; no row if p_service doesn't stop here
         SELECT p_at - time '00:00'
                + CASE WHEN p_at < time '00:00' + make_interval(mins => c.cutoff_min)
@@ -244,21 +332,23 @@ LANGUAGE sql STABLE AS $$
                   ELSE 'wd'
               END = p_day_type
           AND EXISTS (
-                  SELECT 1 FROM service_times s
-                  WHERE s.bus_stop_code = p_stop AND s.service_no = p_service AND s.day_type = p_day_type
+                  SELECT 1 FROM passes s
+                  WHERE s.day_type = p_day_type
                     AND a.since_midnight <= make_interval(mins => s.last_min)
                     AND a.since_midnight + p_horizon >= make_interval(mins => s.first_min)
               )
     ),
     history AS MATERIALIZED (
-        SELECT h.arrived_at, h.monitored
+        SELECT h.arrived_at, h.monitored AND h.direction IS NOT NULL AS tracked
         FROM stop_history(p_stop, p_service,
                           (SELECT min(t0) FROM dates), (SELECT max(t0) FROM dates) + p_horizon) h
+        WHERE h.direction IS NULL
+           OR EXISTS (SELECT 1 FROM passes s WHERE s.direction = h.direction AND s.visit_number = h.visit_number)
     ),
     firsts AS (
         SELECT c.t0,
-               min(h.arrived_at) FILTER (WHERE h.monitored) AS tracked,
-               min(h.arrived_at) FILTER (WHERE NOT h.monitored) AS untracked
+               min(h.arrived_at) FILTER (WHERE h.tracked) AS tracked,
+               min(h.arrived_at) FILTER (WHERE NOT h.tracked) AS untracked
         FROM dates c
         LEFT JOIN history h ON h.arrived_at >= c.t0 AND h.arrived_at < c.t0 + p_horizon
         WHERE poller_covered(p_stop, c.t0 - interval '5 minutes', c.t0 + p_horizon)

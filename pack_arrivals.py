@@ -3,7 +3,7 @@
 Runs as part of daily.py; can also be run alone:
     DATABASE_URL=... python pack_arrivals.py
 
-Each finished day becomes one daily_arrivals row per stop, service and visit, plus the
+Each finished day becomes one daily_arrivals row per stop, service, visit and destination, plus the
 periods the poller was running (poller_coverage), in one transaction per day. Already
 packed days are skipped, so it's safe to rerun.
 """
@@ -51,23 +51,20 @@ def service_date_of(ts: float, cutoff_min: int) -> date:
 def pack_events(rows, day: date, cutoffs: dict[tuple[str, str], int]) -> list[tuple]:
     """daily_arrivals rows for service date `day`.
 
-    `rows` are (stop, service, visit, last_eta, last_seen_at, gone_at, monitored) of
+    `rows` are (stop, service, destination, visit, last_eta, last_seen_at, gone_at, monitored) of
     arrivals, from a range wide enough to include all of the day's service. Buses without
     live GPS are kept apart: a bus was due, but its time is only the timetable's.
     """
     midnight = sg_midnight(day)
     groups: dict[tuple, tuple[list[int], list[int]]] = defaultdict(lambda: ([], []))
-    for stop, service, visit, eta, seen, gone, monitored in rows:
+    for stop, service, destination, visit, eta, seen, gone, monitored in rows:
         estimate = min(max(eta, seen), gone)  # LTA's last prediction, clamped to when it must have passed
         if service_date_of(estimate, cutoffs.get((stop, service), DEFAULT_CUTOFF_MIN)) != day:
             continue
         offset = round((estimate - midnight) / UNIT_SECONDS)
         if 0 <= offset <= MAX_OFFSET:  # always true with cutoffs capped at noon
-            groups[(stop, service, visit or 1)][0 if monitored else 1].append(offset)
-    return [
-        (stop, service, visit, day, sorted(gps), sorted(no_gps) or None)
-        for (stop, service, visit), (gps, no_gps) in groups.items()
-    ]
+            groups[(stop, service, visit or 1, day, destination or "")][0 if monitored else 1].append(offset)
+    return [(*key, sorted(gps), sorted(no_gps) or None) for key, (gps, no_gps) in groups.items()]
 
 
 def coverage_runs(cycles) -> list[tuple[float, float, str | None]]:
@@ -126,7 +123,7 @@ def upload_coverage(cur: psycopg.Cursor, runs) -> None:
 def pack_day(neon: psycopg.Connection, local: sqlite3.Connection, day: date, cutoffs) -> tuple[int, int]:
     midnight = sg_midnight(day)
     events = local.execute(
-        "SELECT bus_stop_code, service_no, visit_number, last_eta, last_seen_at, gone_at, monitored"
+        "SELECT bus_stop_code, service_no, destination_code, visit_number, last_eta, last_seen_at, gone_at, monitored"
         " FROM arrival_events WHERE gone_at >= ? AND gone_at < ?",
         (midnight, midnight + 2 * DAY),
     ).fetchall()
@@ -140,10 +137,10 @@ def pack_day(neon: psycopg.Connection, local: sqlite3.Connection, day: date, cut
         "SELECT ended_at, stops_ok, stops_failed, stop_codes FROM poller_cycles WHERE ended_at >= ? AND ended_at <= ?",
         (midnight - COVERAGE_GAP, end + COVERAGE_GAP),
     ).fetchall()
-    arrivals = sum(len(r[4]) for r in rows)
+    arrivals = sum(len(gps) for *_, gps, _ in rows)
     with neon.transaction(), neon.cursor() as cur:
         with cur.copy(
-            "COPY daily_arrivals (bus_stop_code, service_no, visit_number, service_date,"
+            "COPY daily_arrivals (bus_stop_code, service_no, visit_number, service_date, destination_code,"
             " arrival_offsets, unmonitored_offsets) FROM STDIN"
         ) as copy:
             for row in rows:

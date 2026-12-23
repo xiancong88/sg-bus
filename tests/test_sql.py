@@ -37,15 +37,33 @@ class World:
             "INSERT INTO bus_routes (service_no, direction, stop_sequence, bus_stop_code, wd_first_bus, wd_last_bus,"
             " sat_first_bus, sat_last_bus, sun_first_bus, sun_last_bus) VALUES"
             " ('92', 1, 1, 'S', '05:30', '23:30', '05:30', '23:30', '05:30', '23:30'),"
-            " ('N', 1, 1, 'S', '22:00', '02:00', '22:00', '02:00', NULL, NULL)"  # no Sunday-night service
+            " ('N', 1, 1, 'S', '22:00', '02:00', '22:00', '02:00', NULL, NULL),"  # no Sunday-night service
+            " ('92', 1, 2, 'END', '05:40', '23:40', '05:40', '23:40', '05:40', '23:40'),"
+            " ('N', 1, 2, 'END', '22:10', '02:10', '22:10', '02:10', NULL, NULL)"
         )
 
-    def bus(self, d: date, minute: int, service="92", gps=True):
+    def route(self, service: str, *directions: list[str], first="05:30", last="23:30"):
+        """Add a service, given the stops of each direction. Same times at every stop, every day."""
+        for direction, stops in enumerate(directions, start=1):
+            for sequence, stop in enumerate(stops, start=1):
+                self.neon.execute(
+                    "INSERT INTO bus_routes (service_no, direction, stop_sequence, bus_stop_code, wd_first_bus,"
+                    " wd_last_bus, sat_first_bus, sat_last_bus, sun_first_bus, sun_last_bus)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (service, direction, sequence, stop, *[first, last] * 3),
+                )
+
+    def bus(self, d: date, minute: int, service="92", gps=True, destination="END", visit=1):
         t = sg_midnight(d) + minute * MINUTE
         if t < self.end:
             self.local.execute(
-                "INSERT INTO arrival_events VALUES ('S', ?, 'X', 1, ?, ?, ?, ?)", (service, t, t - 20, t + 20, gps)
+                "INSERT INTO arrival_events VALUES ('S', ?, ?, ?, ?, ?, ?, ?)",
+                (service, destination, visit, t, t - 20, t + 20, gps),
             )
+
+    def daily(self, service: str, minute: int, **kwargs):
+        for d in self.dates:
+            self.bus(d, minute, service, **kwargs)
 
     def service_92(self, skip=lambda d, minute: False, gps=lambda d: True):
         for d in self.dates:
@@ -271,7 +289,7 @@ def test_load_services_agrees_with_typical_wait(neon, tmp_path):
         world.lose(d, start, start + rng.randrange(20), rng.choice([None, (0, 5000)]))
     world.pack()
 
-    services = {s.service_no: s for s in load_services(neon, "S", TUE - timedelta(days=30))}
+    services = {s.name: s for s in load_services(neon, "S", TUE - timedelta(days=30))}
     assert set(services) == {"92", "N"}
     checked = 0
     for service_no, at, minute in [
@@ -305,25 +323,154 @@ def test_history_from_a_few_stops(neon, tmp_path, stop_codes, days):
     assert (prediction.days if prediction else 0) == days
 
 
-def test_load_services_reads_frequencies_and_directions(neon):
+def test_load_services_reads_times_and_frequencies(neon):
     from predict import load_services
 
     neon.execute(
         "INSERT INTO bus_routes (service_no, direction, stop_sequence, bus_stop_code, wd_first_bus, wd_last_bus) VALUES"
-        " ('7', 1, 1, 'S', '05:30', '23:30'), ('7', 2, 40, 'S', '06:30', '00:20'), ('8', 1, 1, 'S', '06:00', '23:00'),"
+        " ('7', 1, 1, 'S', '05:30', '23:30'), ('7', 1, 2, 'EAST', '05:40', '23:40'),"
+        " ('7', 2, 40, 'S', '06:30', '00:20'), ('7', 2, 41, 'WEST', '06:40', '00:30'),"
+        " ('8', 1, 1, 'S', '06:00', '23:00'), ('8', 1, 2, 'EAST', '06:00', '23:00'),"
         " ('9', 1, 1, 'OTHER', '06:00', '23:00')"
     )
+    neon.execute("INSERT INTO bus_stops (bus_stop_code, description) VALUES ('EAST', 'East Int')")
     neon.execute(
         "INSERT INTO bus_services (service_no, direction, am_peak_freq, am_offpeak_freq, pm_peak_freq, pm_offpeak_freq)"
         " VALUES ('7', 1, '08-12', '10-14', '08-10', '15'), ('7', 2, '06-08', '10-14', '08-10', '-')"
     )
-    services = {s.service_no: s for s in load_services(neon, "S", MON)}
-    assert set(services) == {"7", "8"}
-    assert sorted(services["7"].times["wd"]) == [(330, 1410), (390, 1460)]
-    assert (services["7"].headway(hm(8)), services["7"].headway(hm(20))) == (7, 15)
+    services = {s.name: s for s in load_services(neon, "S", MON)}
+    assert set(services) == {"7 to East Int", "7 to WEST", "8"}
+    east, west = services["7 to East Int"], services["7 to WEST"]
+    assert (east.times["wd"], west.times["wd"]) == ([(330, 1410)], [(390, 1460)])
+    assert (east.headway(hm(8)), east.headway(hm(20))) == (10, 15)
+    assert (west.headway(hm(8)), west.headway(hm(20))) == (7, None)
     assert services["8"].headway(hm(8)) is None
-    assert [s.service_no for s in load_services(neon, "S", MON, "8")] == ["8"]
+    assert [s.name for s in load_services(neon, "S", MON, "8")] == ["8"]
     assert load_services(neon, "S", MON, "NOPE") == []
+
+
+# ---- Which way a bus is going ----
+
+def waits_at_8(world) -> dict[str, float | None]:
+    """The wait at 08:00 on MON for each service, by predict.py's name for it."""
+    from predict import load_services
+
+    return {s.name: s.wait_on(MON - timedelta(days=7), hm(8)) for s in load_services(world.neon, "S", world.dates[0])}
+
+
+def test_both_directions_at_one_stop(neon, tmp_path):
+    world = World(neon, tmp_path, TUE)
+    world.route("7", ["WEST", "S", "EAST"], ["EAST", "S", "WEST"])
+    world.daily("7", hm(8, 5), destination="EAST")
+    world.daily("7", hm(8, 12), destination="WEST")
+    world.pack()
+    waits = waits_at_8(world)
+    assert (waits["7 to EAST"], waits["7 to WEST"]) == (5, 12)
+    assert world.wait("7")["median_wait_min"] == 5  # whichever comes first
+    assert [world.wait("7", p_direction=d)["median_wait_min"] for d in (1, 2)] == [5, 12]
+
+
+def test_buses_that_end_here_cannot_be_boarded(neon, tmp_path):
+    world = World(neon, tmp_path, TUE)
+    world.route("7", ["FAR", "S"], ["S", "FAR"])  # an interchange
+    world.route("7A", ["FAR", "S"])  # only ever ends here
+    world.daily("7", hm(8, 2), destination="S")
+    world.daily("7A", hm(8, 2), destination="S")
+    world.daily("7", hm(8, 12), destination="FAR")
+    world.pack()
+    waits = waits_at_8(world)
+    assert waits["7"] == 12  # only one way to go, so its name doesn't say which
+    assert "7A" not in waits
+    assert world.wait("7")["median_wait_min"] == 12
+    assert world.wait("7A")["days"] == 0
+
+
+def test_loop_ends_where_it_starts(neon, tmp_path):
+    # LTA gives both the same destination; only the visit number tells them apart
+    world = World(neon, tmp_path, TUE)
+    world.route("L", ["S", "A", "B", "S"])
+    world.daily("L", hm(8, 2), destination="S", visit=2)
+    world.daily("L", hm(8, 12), destination="S", visit=1)
+    world.pack()
+    assert waits_at_8(world)["L"] == 12
+    assert world.wait("L")["median_wait_min"] == 12
+
+
+def test_loop_that_passes_a_stop_twice(neon, tmp_path):
+    world = World(neon, tmp_path, TUE)
+    world.route("L", ["T", "S", "A", "S", "T"])
+    world.daily("L", hm(8, 12), destination="T", visit=1)
+    world.daily("L", hm(8, 5), destination="T", visit=2)
+    world.pack()
+    waits = waits_at_8(world)
+    assert (waits["L (pass 1)"], waits["L (pass 2)"]) == (12, 5)
+    assert world.wait("L")["median_wait_min"] == 5  # either gets you on
+
+
+def test_visit_number_beyond_the_route_is_the_last_pass(neon, tmp_path):
+    world = World(neon, tmp_path, TUE)
+    world.daily("92", hm(8, 5), visit=2)  # 92 only passes once
+    world.pack()
+    assert waits_at_8(world)["92"] == 5
+
+
+def test_bus_whose_direction_is_unknown_makes_the_wait_unknown(neon, tmp_path):
+    import math
+
+    world = World(neon, tmp_path, TUE)
+    world.route("7", ["WEST", "S", "EAST"], ["EAST", "S", "WEST"])
+    world.daily("7", hm(8, 3), destination="DIVERTED")
+    world.daily("7", hm(8, 1), destination="WEST")
+    world.daily("7", hm(8, 12), destination="EAST")
+    world.pack()
+    waits = waits_at_8(world)
+    assert (waits["7 to EAST"], waits["7 to WEST"]) == (None, 1)
+    assert waits["7 to EAST"] != math.inf
+    assert (world.wait("7", p_direction=1)["days_no_gps"], world.wait("7", p_direction=2)["days"]) == (19, 19)
+
+
+@pytest.mark.parametrize(
+    "destination, direction",
+    [
+        pytest.param("EAST", 1, id="to the end"),
+        pytest.param("WEST", 2, id="to the other end"),
+        pytest.param("MIDEAST", 1, id="short trip"),
+        pytest.param("MIDWEST", 2, id="short trip the other way"),
+        pytest.param("S", None, id="ends here, though neither direction does"),
+        pytest.param("ELSEWHERE", None, id="not on the route"),
+        pytest.param("", None, id="not given"),
+    ],
+)
+def test_direction_of(neon, tmp_path, destination, direction):
+    world = World(neon, tmp_path, TUE)
+    world.route("7", ["WEST", "MIDWEST", "S", "MIDEAST", "EAST"], ["EAST", "MIDEAST", "S", "MIDWEST", "WEST"])
+    world.route("ONE", ["S", "EAST"])
+    world.route("TWINS", ["S", "A", "S"], ["S", "B", "S"])  # two loops from one terminus
+    find = "SELECT direction_of('S', %s, %s)"
+    assert neon.execute(find, ("7", destination)).fetchone()[0] == direction
+    assert neon.execute(find, ("ONE", destination)).fetchone()[0] == 1  # there's only one it can be
+    assert neon.execute(find, ("TWINS", "S")).fetchone()[0] is None
+
+
+def test_upgrading_a_table_without_destinations(neon):
+    from conftest import SCHEMA
+
+    neon.execute("DROP TABLE daily_arrivals CASCADE")
+    neon.execute(
+        "CREATE TABLE daily_arrivals (bus_stop_code text, service_no text, visit_number smallint, service_date date,"
+        " arrival_offsets smallint[] NOT NULL, PRIMARY KEY (bus_stop_code, service_no, visit_number, service_date))"
+    )
+    neon.execute("INSERT INTO daily_arrivals VALUES ('S', '92', 1, '2026-10-26', '{7260}')")
+    neon.execute("INSERT INTO bus_routes (service_no, direction, stop_sequence, bus_stop_code) VALUES ('92', 1, 1, 'S')")
+    for _ in range(2):
+        neon.execute(SCHEMA.read_text())
+    # Old rows still work where there's only one direction, and a second destination now fits
+    neon.execute(
+        "INSERT INTO daily_arrivals (bus_stop_code, service_no, visit_number, service_date, destination_code, arrival_offsets)"
+        " VALUES ('S', '92', 1, '2026-10-26', 'END', '{7300}')"
+    )
+    rows = neon.execute("SELECT direction, destination_code FROM stop_history('S', '92', '2026-10-26', '2026-10-27') ORDER BY 1, 2")
+    assert rows.fetchall() == [(1, ""), (1, "END")]
 
 
 def test_public_holidays_are_loaded(neon):

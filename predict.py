@@ -44,15 +44,16 @@ Samples = list[tuple[float, float]]  # (wait in minutes, weight); math.inf = no 
 
 @dataclass
 class Service:
-    """Everything known about one service at one stop. Minutes are since midnight of the
-    service day, so 00:20 at the end of the evening is 1460."""
+    """Everything known about one service at one stop, one way: a service that leaves in both
+    directions, or a loop that passes twice, is two of these. Minutes are since midnight of
+    the service day, so 00:20 at the end of the evening is 1460."""
 
-    service_no: str
-    times: dict[str, list[tuple[int, int]]]  # day type -> (first bus, last bus), one per route through the stop
+    name: str  # the service number, and which way where there's a choice
+    times: dict[str, list[tuple[int, int]]]  # day type -> (first bus, last bus)
     cutoff_min: int = DEFAULT_CUTOFF_MIN  # when its service day ends
-    frequencies: list[tuple] = field(default_factory=list)  # LTA's four frequency bands, one row per direction
+    frequency: tuple | None = None  # as LTA publishes it, by frequency_band()
     tracked: list[float] = field(default_factory=list)  # arrival times, sorted
-    untracked: list[float] = field(default_factory=list)  # buses without live GPS, sorted
+    untracked: list[float] = field(default_factory=list)  # buses without live GPS or a known direction, sorted
     coverage: list[tuple[float, float]] = field(default_factory=list)
     holidays: set[date] = field(default_factory=set)
     _waits: dict = field(default_factory=dict, repr=False)
@@ -70,10 +71,8 @@ class Service:
         return any(minute <= last and minute + HORIZON_MIN >= first for first, last in self.times.get(kind, []))
 
     def headway(self, minute: float) -> float | None:
-        """LTA's published minutes between buses, or None. With two directions, the more frequent."""
-        band = frequency_band(minute)
-        published = [h for f in self.frequencies if (h := parse_frequency(f[band]))]
-        return min(published, default=None)
+        """LTA's published minutes between buses, or None."""
+        return parse_frequency(self.frequency[frequency_band(minute)]) if self.frequency else None
 
     def wait_on(self, d: date, minute: float) -> float | None:
         """How long you'd have waited on service day `d`. math.inf if no bus came, None if we can't tell."""
@@ -93,13 +92,13 @@ class Service:
             return (arrivals[i] - start) / 60 if i < len(arrivals) and arrivals[i] < end else math.inf
 
         wait = first_wait(self.tracked)
-        # A bus without GPS was due before it: no telling how long the wait really was
+        # A bus we can't be sure of came before it: no telling how long the wait really was
         return None if first_wait(self.untracked) < wait else wait
 
 
 @dataclass
 class Prediction:
-    service_no: str
+    name: str
     kind: str  # day type: 'wd', 'sat' or 'sun'
     days: int  # days of history it's based on
     headway: float | None  # LTA's published minutes between buses
@@ -200,7 +199,7 @@ def predict(service: Service, d: date, minute: float, until: date) -> Prediction
     if not samples:
         return None
     return Prediction(
-        service.service_no, kind, days, service.headway(minute),
+        service.name, kind, days, service.headway(minute),
         *(quantile(samples, q) for q in (0.1, 0.5, 0.9)),
         no_bus_share=sum(weight for wait, weight in history if wait == math.inf) / days if days else 0.0,
     )
@@ -209,35 +208,52 @@ def predict(service: Service, d: date, minute: float, until: date) -> Prediction
 # ---- Loading ----
 
 def load_services(conn: psycopg.Connection, stop: str, since: date, service_no: str | None = None) -> list[Service]:
-    """Every service at `stop` (or just `service_no`), with its history from `since` on."""
-    services: dict[str, Service] = {}
-    for svc, cutoff in conn.execute(
-        "SELECT service_no, cutoff_min FROM service_day_cutoffs"
-        " WHERE bus_stop_code = %(stop)s AND service_no = coalesce(%(svc)s::text, service_no)",
-        {"stop": stop, "svc": service_no},
+    """Every service you can board at `stop` (or just `service_no`), with its history from
+    `since` on. One for each way it goes; see stop_passes in schema.sql."""
+    params = {"stop": stop, "svc": service_no, "since": datetime.combine(since, datetime.min.time(), SG)}
+    passes: dict[tuple[str, int, int], Service] = {}  # by service number, direction and visit
+    ends: dict[tuple[str, int, int], str] = {}
+    for svc, direction, visit, end, kind, first, last, cutoff in conn.execute(
+        "SELECT service_no, direction, visit_number, coalesce(b.description, destination_code),"
+        " day_type, first_min, last_min, cutoff_min"
+        " FROM service_times JOIN service_day_cutoffs USING (bus_stop_code, service_no)"
+        " LEFT JOIN bus_stops b ON b.bus_stop_code = destination_code"
+        " WHERE service_times.bus_stop_code = %(stop)s AND service_no = coalesce(%(svc)s::text, service_no)"
+        " AND NOT ends_here ORDER BY service_no, direction, visit_number", params,
     ):
-        services[svc] = Service(svc, defaultdict(list), cutoff)
-    if not services:
+        key = (svc, direction, visit)
+        service = passes.setdefault(key, Service(svc, defaultdict(list), cutoff))
+        service.times[kind].append((first, last))
+        ends[key] = end
+    if not passes:
         return []
-    params = {"stop": stop, "services": list(services), "since": datetime.combine(since, datetime.min.time(), SG)}
 
-    for svc, kind, first, last in conn.execute(
-        "SELECT service_no, day_type, first_min, last_min FROM service_times"
-        " WHERE bus_stop_code = %(stop)s AND service_no = ANY (%(services)s)", params,
+    for key, service in passes.items():
+        svc, direction, visit = key
+        if len({d for s, d, _ in passes if s == svc}) > 1:
+            service.name += f" to {ends[key]}"
+        if len([1 for s, d, _ in passes if (s, d) == (svc, direction)]) > 1:
+            service.name += f" (pass {visit})"
+    params["services"] = sorted({svc for svc, _, _ in passes})
+
+    for svc, direction, *bands in conn.execute(
+        "SELECT service_no, direction, am_peak_freq, am_offpeak_freq, pm_peak_freq, pm_offpeak_freq"
+        " FROM bus_services WHERE service_no = ANY (%(services)s)", params,
     ):
-        services[svc].times[kind].append((first, last))
-    for svc, _, *bands in conn.execute(
-        "SELECT DISTINCT service_no, direction, am_peak_freq, am_offpeak_freq, pm_peak_freq, pm_offpeak_freq"
-        " FROM bus_routes JOIN bus_services USING (service_no, direction)"
-        " WHERE bus_stop_code = %(stop)s AND service_no = ANY (%(services)s)", params,
-    ):
-        services[svc].frequencies.append(tuple(bands))
-    for svc, arrived_at, monitored in conn.execute(
-        "SELECT s.service_no, extract(epoch FROM h.arrived_at)::float, h.monitored"
+        for (s, d, _), service in passes.items():
+            if (s, d) == (svc, direction):
+                service.frequency = tuple(bands)
+    for svc, direction, visit, arrived_at, monitored in conn.execute(
+        "SELECT s.service_no, h.direction, h.visit_number, extract(epoch FROM h.arrived_at)::float, h.monitored"
         " FROM unnest(%(services)s::text[]) s(service_no),"
-        " stop_history(%(stop)s, s.service_no, %(since)s, now()) h ORDER BY 2", params,
+        " stop_history(%(stop)s, s.service_no, %(since)s, now()) h ORDER BY 4", params,
     ):
-        (services[svc].tracked if monitored else services[svc].untracked).append(arrived_at)
+        if direction is None:  # it could have been any of them
+            for (s, _, _), service in passes.items():
+                if s == svc:
+                    service.untracked.append(arrived_at)
+        elif service := passes.get((svc, direction, visit)):  # else it ended here
+            (service.tracked if monitored else service.untracked).append(arrived_at)
 
     # Only from `since`, like the arrivals: before it we'd seem to have watched and seen no bus
     coverage = conn.execute(
@@ -246,9 +262,9 @@ def load_services(conn: psycopg.Connection, stop: str, since: date, service_no: 
         " WHERE covered_to >= %(since)s AND (stop_codes IS NULL OR %(stop)s = ANY (stop_codes))", params,
     ).fetchall()
     holidays = {h for (h,) in conn.execute("SELECT holiday FROM public_holidays")}
-    for service in services.values():
+    for service in passes.values():
         service.coverage, service.holidays = coverage, holidays
-    return list(services.values())
+    return list(passes.values())
 
 
 # ---- Command line ----
@@ -272,23 +288,20 @@ def basis(p: Prediction) -> str:
 
 def describe(services: list[Service], at: datetime, until: date) -> list[str]:
     found = (predict(s, *s.service_time(at), until) for s in services)
-    predictions = sorted((p for p in found if p), key=lambda p: (p.wait, p.service_no))
+    predictions = sorted((p for p in found if p), key=lambda p: (p.wait, p.name))
     lines = []
     if predictions:
         rows = [("Service", "Next bus", "Wait", "8 days in 10", "Based on")]
         for p in predictions:
             wait = f"over {HORIZON_MIN} min" if p.wait == math.inf else f"{round(p.wait)} min"
-            rows.append((p.service_no, clock(at, p.wait), wait, f"{clock(at, p.early)} to {clock(at, p.late)}", basis(p)))
+            rows.append((p.name, clock(at, p.wait), wait, f"{clock(at, p.early)} to {clock(at, p.late)}", basis(p)))
         widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
         lines += ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
     for p in predictions:
         if p.no_bus_share >= 0.05:
-            lines.append(f"{p.service_no}: no bus within {HORIZON_MIN} minutes on {p.no_bus_share:.0%} of those days")
-    for s in services:
-        if len(s.frequencies) > 1:
-            lines.append(f"{s.service_no}: stops here in both directions; this is whichever comes first")
-    predicted = {p.service_no for p in predictions}
-    if missing := sorted(s.service_no for s in services if s.service_no not in predicted):
+            lines.append(f"{p.name}: no bus within {HORIZON_MIN} minutes on {p.no_bus_share:.0%} of those days")
+    predicted = {p.name for p in predictions}
+    if missing := sorted(s.name for s in services if s.name not in predicted):
         lines.append(f"Not running then, or nothing known: {', '.join(missing)}")
     return lines
 
@@ -323,7 +336,7 @@ def main() -> None:
             sys.exit(f"LTA has no bus stop {args.stop}")
         services = load_services(conn, args.stop, until - timedelta(days=LOOKBACK_DAYS), args.service)
         if not services:
-            sys.exit(f"Service {args.service} doesn't stop at {args.stop}" if args.service else f"No services at {args.stop}")
+            sys.exit(f"{f'Service {args.service}' if args.service else 'No service'} can be boarded at {args.stop}")
         holidays = dict(conn.execute("SELECT holiday, name FROM public_holidays").fetchall())
 
     print(f"{args.stop} {', '.join(filter(None, stop))}")

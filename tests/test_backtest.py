@@ -16,7 +16,7 @@ def make_service(bus_times, freq="15-15") -> Service:
     dates = [LAST - timedelta(days=n) for n in range(70)]
     tracked = sorted(sg_midnight(d) + m * 60 for d in dates for m in bus_times(d))
     return Service(
-        "92", {k: [(330, 1410)] for k in ("wd", "sat", "sun")}, 150, [(freq,) * 4], tracked, coverage=[(0.0, 4e9)]
+        "92", {k: [(330, 1410)] for k in ("wd", "sat", "sun")}, 150, (freq,) * 4, tracked, coverage=[(0.0, 4e9)]
     )
 
 
