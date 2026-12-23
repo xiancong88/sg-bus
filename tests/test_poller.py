@@ -93,6 +93,24 @@ def imminent_eta() -> str:
     return datetime.now(SG).replace(microsecond=0).isoformat()
 
 
+class Flushes:
+    """Polls stops flush by flush and keeps what comes out for the local store."""
+
+    def __init__(self, n_stops: int):
+        self.client = FakeClient()
+        self.poller = Poller(self.client, keep_raw=False)
+        self.stops = [f"{i:05d}" for i in range(n_stops)]
+        self.events: list[tuple] = []
+        self.cycles: list[tuple[int, int]] = []  # (ok, failed)
+
+    def flush(self, listed=(), empty=(), final=False):
+        poll_all(self.poller, self.client, listed, arrival_response(imminent_eta()))
+        poll_all(self.poller, self.client, empty, [])
+        drained = self.poller.drain(final)
+        self.events += drained.events
+        self.cycles += [(ok, failed) for _, ok, failed in drained.cycles]
+
+
 @pytest.mark.parametrize(
     "n_stops, n_emptied, expect_outage",
     [
@@ -102,15 +120,88 @@ def imminent_eta() -> str:
     ],
 )
 def test_outage_discards_arrivals_from_empty_responses(n_stops, n_emptied, expect_outage):
-    client = FakeClient()
-    poller = Poller(client, keep_raw=False)
-    stops = [f"{i:05d}" for i in range(n_stops)]
-    poll_all(poller, client, stops, arrival_response(imminent_eta()))
-    poller.drain()
+    f = Flushes(n_stops)
+    f.flush(listed=f.stops)
+    f.flush(empty=f.stops[:n_emptied], listed=f.stops[n_emptied:])
+    assert f.events == []  # not yet: the next flush could still show it was an outage
+    f.flush(final=True)
+    assert len(f.events) == (0 if expect_outage else n_emptied)
 
-    poll_all(poller, client, stops[:n_emptied], [])
-    events, *_ = poller.drain()
-    assert len(events) == (0 if expect_outage else n_emptied)
+
+def test_outage_starting_just_before_a_flush():
+    f = Flushes(200)
+    f.flush(listed=f.stops)
+    # 20 stops is too few to notice in the flush it starts in
+    f.flush(listed=f.stops[20:], empty=f.stops[:20])
+    f.flush(empty=f.stops)
+    f.flush(final=True)
+    assert f.events == []
+
+
+def test_outage_is_logged_as_failed_until_stops_list_buses_again():
+    f = Flushes(200)
+    f.flush(listed=f.stops)
+    f.flush(listed=f.stops)
+    f.flush(listed=f.stops)
+    f.flush(empty=f.stops)
+    f.flush(empty=f.stops)  # nothing newly empty here, but still an outage
+    f.flush()  # and with no stops due
+    f.flush(listed=f.stops[:20], empty=f.stops[20:])  # barely anything back
+    f.flush(listed=f.stops)  # back; the first polls of this flush may still have been empty
+    f.flush(listed=f.stops)
+    # The night's last few buses go after it: a normal end of night, not another outage
+    f.flush(empty=f.stops[:20], listed=f.stops[20:], final=True)
+    good, out = (200, 0), (0, 200)
+    # The flush before the first empty one is written off too: it may have started there
+    assert f.cycles == [good, good, out, out, out, (0, 1), out, out, good, good]
+    assert len(f.events) == 20
+
+
+def test_outage_already_on_when_service_starts():
+    f = Flushes(200)
+    f.poller.stops_in_service = 0
+    f.flush(empty=f.stops)  # half an hour before the first buses: nothing to list is normal
+    f.flush(empty=f.stops)
+    f.poller.stops_in_service = 150
+    f.flush(empty=f.stops)
+    f.flush(empty=f.stops)
+    f.flush(listed=f.stops)
+    f.flush(listed=f.stops, final=True)
+    good, out = (200, 0), (0, 200)
+    assert f.cycles == [good, out, out, out, out, good]
+
+
+def test_cycle_where_polls_hang_is_not_logged():
+    f = Flushes(3)
+    assert f.poller.claim("00000")  # started, never finishes
+    f.flush(final=True)
+    assert f.cycles == []
+
+
+def test_quiet_night_is_logged():
+    f = Flushes(3)
+    f.flush(final=True)
+    assert f.cycles == [(0, 0)]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(None, id="Services is null"),
+        pytest.param([{"ServiceNo": "7", "NextBus": {"EstimatedArrival": "garbage"}}], id="unreadable ETA"),
+        pytest.param([{"NextBus": {"EstimatedArrival": "2026-10-26T08:00:00+08:00"}}], id="no service number"),
+    ],
+)
+def test_stop_survives_a_malformed_response(response):
+    f = Flushes(1)
+    f.flush(listed=f.stops)
+    poll_all(f.poller, f.client, f.stops, response)
+    drained = f.poller.drain()
+    assert (drained.ok, drained.failed, drained.in_flight) == (0, 1, 0)
+    assert "stop 00000" in drained.first_error
+    # Polled again next time, and the bus listed before the bad response isn't lost
+    f.flush(empty=f.stops, final=True)
+    assert len(f.events) == 1
 
 
 def test_previous_poll_still_running_is_not_repeated():
