@@ -39,6 +39,12 @@ def run(polls) -> list[tuple]:
         pytest.param([(0, [bus(15)]), (1, [])], [], id="far bus vanishing is a glitch"),
         pytest.param([(0, [bus(0.5)]), (1, [bus(12)])], [("7", 1, 0.5)], id="old bus gone, new bus listed"),
         pytest.param([(0, [bus(0.5), bus(10)]), (7, [bus(10)])], [], id="gap too long to compare"),
+        pytest.param([(0, [bus(1), bus(3), bus(14)]), (1, [bus(2.1), bus(4.1), bus(14.5)])], [], id="two close buses both delayed"),
+        pytest.param([(0, [bus(1), bus(3)]), (1, [bus(2.1), bus(4.1)])], [], id="two close buses both delayed, no third"),
+        pytest.param([(0, [bus(0.5), bus(2.5), bus(14)]), (1, [bus(2.7), bus(14), bus(25)])], [("7", 1, 0.5)], id="first of two close buses passes"),
+        pytest.param([(0, [bus(0.5), bus(2.5)]), (1, [bus(2.1)])], [("7", 1, 0.5)], id="one of two close buses left"),
+        pytest.param([(0, [bus(1), bus(10), bus(20)]), (1, [bus(1.2), bus(25), bus(35)])], [], id="later bus cancelled"),
+        pytest.param([(0, [bus(1), bus(10), bus(20)]), (1, [bus(1), bus(10)])], [], id="last bus drops off the list"),
         pytest.param(
             [(0, [bus(0.5, visit=1), bus(3, visit=2)]), (1, [bus(3, visit=2), bus(9, visit=1)])],
             [("7", 1, 0.5)],

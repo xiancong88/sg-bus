@@ -10,9 +10,11 @@ from datetime import datetime, timedelta
 
 # Polls further apart than this (overnight, outages) are too far apart to compare
 MAX_GAP = timedelta(minutes=5)
-# The new first bus is matched to the previously listed bus with the closest ETA,
-# if one is within this; otherwise it's a newly listed bus and every old one has gone
+# Two listings whose ETAs differ by this much or more can't be the same bus
 MATCH_TOLERANCE = timedelta(minutes=5)
+# How much better the match has to be, per bus, to conclude that buses have passed. Without
+# it, two close buses that are both delayed look like one passing and a new one appearing.
+DEPARTURE_PENALTY = timedelta(seconds=15)
 # A vanished bus whose ETA was still this far in the future can't have arrived;
 # it's a glitch in the API response, so don't record it
 PLAUSIBLE_SLACK = timedelta(minutes=2)
@@ -30,16 +32,29 @@ def _group(rows: list[dict]) -> dict[GroupKey, list[dict]]:
     return groups
 
 
-def _departed(before: list[dict], after: list[dict]) -> int:
-    """How many buses from the front of `before` are no longer listed in `after`."""
-    if not after:
-        return len(before)
-    first = after[0]["estimated_arrival"]
-    best_k, best_diff = len(before), MATCH_TOLERANCE
-    for k, bus in enumerate(before):
-        diff = abs(first - bus["estimated_arrival"])
-        if diff < best_diff:
-            best_k, best_diff = k, diff
+def _departed(before: list[dict], after: list[dict], polled_at: datetime) -> int:
+    """How many buses from the front of `before` have passed, given `after` is listed now.
+
+    Tries each possible number, lining up the buses that would be left with the new list,
+    and takes the one where their ETAs moved least. Comparing the whole queue rather than
+    just its first bus is what tells a delay from a departure when buses run close together.
+    """
+    # Only buses that were due by now can have passed
+    due = 0
+    while due < len(before) and before[due]["estimated_arrival"] <= polled_at + PLAUSIBLE_SLACK:
+        due += 1
+
+    # If nothing lines up, the new list is all new buses and every due one has gone
+    best_k, best_cost = due, MATCH_TOLERANCE
+    for k in range(due + 1):
+        left = before[k:]
+        if not left:
+            break
+        moved = [min(abs(b["estimated_arrival"] - a["estimated_arrival"]), MATCH_TOLERANCE) for b, a in zip(left, after)]
+        moved += [MATCH_TOLERANCE] * (len(left) - len(moved))  # still due, but no longer listed
+        cost = sum(moved, timedelta()) / len(moved) + k * DEPARTURE_PENALTY
+        if cost < best_cost:
+            best_k, best_cost = k, cost
     return best_k
 
 
@@ -64,9 +79,7 @@ class ArrivalTracker:
         last_seen_at, last_groups = previous
         events = []
         for key, before in last_groups.items():
-            for bus in before[: _departed(before, groups.get(key, []))]:
-                if bus["estimated_arrival"] > polled_at + PLAUSIBLE_SLACK:
-                    continue
+            for bus in before[: _departed(before, groups.get(key, []), polled_at)]:
                 events.append(
                     {
                         "bus_stop_code": stop_code,
