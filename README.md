@@ -1,7 +1,7 @@
 # sg-bus-history
 
-Records when Singapore buses actually arrive at stops, so you can answer questions LTA's
-live API can't: *if I'm at the stop at 8:00 tomorrow, how long will I wait?*
+Records when Singapore buses actually arrive at stops, and predicts from that what LTA's
+live API can't: *if I'm at the stop at 8:00 next Monday, when will the bus come?*
 
 It polls [LTA DataMall](https://datamall.lta.gov.sg)'s Bus Arrival API for every stop in
 service, works out from consecutive polls when each bus passed, and keeps that history in
@@ -23,7 +23,7 @@ daily.py         │  arrivals, coverage ───────┼── pack ─
 
 - **The poller never touches Neon.** It writes arrivals, poll coverage and (optionally) raw
   API rows to a local SQLite file, and reads its timetable and ridership from a local cache.
-- **`daily.py` is the only thing that touches Neon**, once a day: it syncs LTA's stops,
+- **`daily.py` is the only thing that writes to Neon**, once a day: it syncs LTA's stops,
   services and routes, loads new monthly ridership, refreshes the poller's cache, and packs
   each finished day into `daily_arrivals`. Neon's compute wakes for a few minutes a day,
   well inside the free plan's 100 CU-hours a month.
@@ -79,6 +79,41 @@ python daily.py                                           # the daily job (syste
 The daily job's steps also run on their own: `sync_static.py`, `load_ridership.py`
 (`--file` for a downloaded `transport_node_bus_YYYYMM.zip`) and `pack_arrivals.py`.
 
+## Predicting
+
+```bash
+python predict.py 11361 "2026-12-28 08:00"               # every service at the stop
+python predict.py 11361 "2026-12-28 08:00" --service 92
+```
+
+```
+Service  Next bus  Wait   8 days in 10    Based on
+92       08:04     4 min  08:01 to 08:10  38 weekdays
+14       08:07     7 min  08:01 to 08:17  only 3 weekdays, and LTA's every 14 min
+```
+
+(Made-up numbers, to show the format.) It looks at the last 8 weeks of days of the same
+kind: weekdays, Saturdays, or Sundays and public holidays. "Next bus" is the middle of what
+would have happened on those days, and "8 days in 10" leaves out the earliest and latest
+tenth. LTA's published frequency counts as two extra days, so it dominates when there's
+little history and fades as history builds up. Within the next half hour, LTA's live arrival
+times are better.
+
+**Check that it's worth using.** For a frequent service, history may not beat "half the gap
+between buses" from LTA's published frequency. `backtest.py` predicts recent days from only
+the history there was at the time, and says which was closer:
+
+```bash
+python backtest.py --stops 11361,11369    # or no --stops, for a sample of 50
+```
+
+It needs history to predict from and then at least 5 days to predict, so give it two to
+three weeks. The way waits are combined was chosen on simulated buses; run this before
+relying on it, and after changing it.
+
+It doesn't know about school holidays, rain, roadworks or timetable changes, except as far
+as they've already shown up in the last 8 weeks.
+
 ## Using the data
 
 In Neon:
@@ -94,8 +129,9 @@ SELECT * FROM typical_wait('11361', '92', '00:15', 'sat');
 -- Every arrival in a time range; monitored = false for buses without live GPS
 SELECT * FROM stop_history('11361', '92', now() - interval '7 days', now());
 
--- Public holidays run the Sunday timetable; add them so they're counted that way
-INSERT INTO public_holidays VALUES ('2026-12-25', 'Christmas Day');
+-- Public holidays run the Sunday timetable. 2026 and 2027 are built in (schema.sql); add
+-- later years when the Ministry of Manpower announces them
+INSERT INTO public_holidays VALUES ('2028-12-25', 'Christmas Day');
 ```
 
 `typical_wait` returns `days` (how many days the answer is based on), `days_no_bus` (of
@@ -132,6 +168,8 @@ positions_map(                                              # where buses have b
 | `sync_static.py` | LTA stops, services and routes into Neon |
 | `load_ridership.py` | Monthly passenger volume by stop and hour, for polling intervals |
 | `pack_arrivals.py` | Packs finished days into Neon, prunes the local store |
+| `predict.py` | Predicts the next bus at a future date and time |
+| `backtest.py` | Checks predictions against what happened, and against LTA's frequency |
 | `lta.py` | LTA DataMall client and response parsing |
 | `bus_map.py` | Folium maps: live buses, seen positions, OpenStreetMap routes |
 | `schema.sql` | Neon tables, views and SQL functions |
@@ -145,8 +183,8 @@ pytest
 ```
 
 The tests cover the arrival logic, scheduling and polling intervals, outage detection,
-the local store, packing and coverage, response parsing and the LTA data loads, without
-needing an API key.
+the local store, packing and coverage, response parsing, the LTA data loads, predictions and
+the backtest, without needing an API key.
 
 The SQL functions need a real Postgres, and **those tests are skipped without one**. Run
 them after any change to `schema.sql` or `pack_arrivals.py`. They work in a temporary schema
