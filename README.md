@@ -37,17 +37,22 @@ daily.py         │  arrivals, coverage ───────┼── pack ─
   data about 19 seconds old on average instead of 30. Tune with `--fast-min-tap-ins` /
   `--slow-max-tap-ins`, or set one rate for every stop with `--interval`.
 - **Working out arrivals:** the API has no vehicle IDs, only up to three predicted arrivals per
-  service. When a bus at the front of a stop's list is missing on the next poll, it has passed.
-  Its arrival time is LTA's last prediction, clamped to between the two polls.
+  service. Each poll's list is lined up with the previous one; buses missing from the front
+  have passed. The arrival time is LTA's last prediction, clamped to between the two polls.
 - **API outages:** during maintenance the API returns nothing for every stop, which would
-  read as every bus arriving. When many stops go empty at once, those arrivals are discarded.
+  read as every bus arriving. When many stops go empty at once, or none list a bus while
+  the timetable says dozens should, those arrivals are discarded and the cycles are logged
+  as failed until stops list buses again.
 - **Coverage:** every poll cycle is logged, and packed into Neon as periods of continuous
-  polling, so analysis can tell "no bus came" from "the poller was down".
+  polling, so analysis can tell "no bus came" from "the poller or the API was down".
+- **Buses without live GPS** are kept, but apart: one was due, but its time is only the
+  timetable's. They never count as a measured arrival or as a missing bus.
 - **Packing:** each finished service day becomes one row per stop and service, with arrival
   times as 2-byte offsets (4-second resolution): about 3.6 bytes per arrival, ~9 MB a day,
-  so ~100 days of history per GB. A service day ends halfway through the overnight gap
-  between its last and first bus (02:55 for a 00:20 last bus), so late-night buses stay
-  with their own day. Days are packed two days later; detail stays on the VM for 14 days.
+  so ~100 days of history per GB; buses without GPS add to that. A service day ends halfway
+  through the overnight gap between its last and first bus (02:55 for a 00:20 last bus), so
+  late-night buses stay with their own day. Days are packed two days later; detail stays on
+  the VM for 14 days.
 
 ## Setup
 
@@ -80,15 +85,25 @@ In Neon:
 
 ```sql
 -- Typical wait at stop 11361 for service 92 if you arrive at 08:00 on a weekday,
--- over the last 28 days the poller fully covered
+-- from the days in the last 28 that the poller fully covered
 SELECT * FROM typical_wait('11361', '92', '08:00', 'wd');
 
--- Every arrival in a time range
+-- After midnight is still the evening before's service: 00:15 on Saturday night is 'sat'
+SELECT * FROM typical_wait('11361', '92', '00:15', 'sat');
+
+-- Every arrival in a time range; monitored = false for buses without live GPS
 SELECT * FROM stop_history('11361', '92', now() - interval '7 days', now());
 
 -- Public holidays run the Sunday timetable; add them so they're counted that way
 INSERT INTO public_holidays VALUES ('2026-12-25', 'Christmas Day');
 ```
+
+`typical_wait` returns `days` (how many days the answer is based on), `days_no_bus` (of
+those, how many had no bus within the hour), the median and 90th percentile wait, and
+`days_no_gps` (days left out because a bus without live GPS was due first). With `days` at 0
+the waits are NULL: there's no history yet, or the timetable has no such service at that
+stop and time. Look at `days` before trusting the 90th percentile: four weeks has only
+four Saturdays.
 
 History in Neon runs two days behind; the most recent days are on the VM until packed.
 
@@ -131,7 +146,29 @@ pytest
 
 The tests cover the arrival logic, scheduling and polling intervals, outage detection,
 the local store, packing and coverage, response parsing and the LTA data loads, without
-needing an API key or a database.
+needing an API key.
+
+The SQL functions need a real Postgres, and **those tests are skipped without one**. Run
+them after any change to `schema.sql` or `pack_arrivals.py`. They work in a temporary schema
+and never use `DATABASE_URL`:
+
+```bash
+docker run -d --rm --name sg-bus-test -p 5433:5432 -e POSTGRES_PASSWORD=test postgres:16
+TEST_DATABASE_URL=postgresql://postgres:test@localhost:5433/postgres pytest
+docker stop sg-bus-test
+```
+
+## Upgrading from before outages and buses without GPS were recorded
+
+`daily.py` updates the Neon schema by itself. But days packed by the older version still
+count outages and buses without GPS as "no bus came", and that can't be corrected in place.
+To drop them, and pack again what's still on the VM (the last 14 days):
+
+```sql
+TRUNCATE daily_arrivals, packed_days, poller_coverage;
+```
+
+Then run `daily.py`. Outages before the upgrade stay in those 14 days, as they weren't logged.
 
 ## Upgrading from the version that wrote arrivals to Neon
 
@@ -158,5 +195,10 @@ Then run `daily.py` to create the new tables.
 - **Arrival inference is an estimate.** A bus missing from one response by glitch can be
   counted as an arrival, and buses under a minute apart can be confused. Validate with
   `--raw` on a few stops before trusting it.
+- **Outages can be missed when polling under 50 stops** (`--stops`), as there are too few to
+  tell one from the last buses of the night, or when they last only a few seconds.
+- **Coverage is for the poller as a whole,** not per stop: it doesn't notice one stop failing.
+- **Directions are mixed** where a service calls at the same stop both ways, mostly at
+  interchanges: `daily_arrivals` doesn't keep the destination.
 - **Restarts:** tracker state is in memory, so the first poll of each stop after a restart
   records no arrivals.
