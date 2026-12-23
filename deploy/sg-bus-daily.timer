@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the sg-bus-history daily job after the night's last buses
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 Asia/Singapore
+# If the machine was off at 04:30, run as soon as it's back
+Persistent=true
+
+[Install]
+WantedBy=timers.target

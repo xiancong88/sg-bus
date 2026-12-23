@@ -1,0 +1,11 @@
+[Unit]
+Description=sg-bus-history daily job (sync, ridership, pack into Neon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/sg-bus-history
+EnvironmentFile=/home/ubuntu/sg-bus-history/.env
+ExecStart=/home/ubuntu/sg-bus-history/.venv/bin/python daily.py

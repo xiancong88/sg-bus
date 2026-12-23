@@ -1,0 +1,15 @@
+[Unit]
+Description=sg-bus-history poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/sg-bus-history
+EnvironmentFile=/home/ubuntu/sg-bus-history/.env
+ExecStart=/home/ubuntu/sg-bus-history/.venv/bin/python poller.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,4 @@
+requests
+folium
+psycopg[binary]
+tzdata  # time zone data for zoneinfo on Windows; harmless elsewhere

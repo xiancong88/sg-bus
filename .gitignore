@@ -1,0 +1,15 @@
+# Secrets: never commit your LTA key or database URL
+.env
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Generated maps
+*.html
+
+# The poller's local store
+data/
