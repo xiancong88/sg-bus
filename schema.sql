@@ -69,29 +69,39 @@ CREATE TABLE IF NOT EXISTS public_holidays (
 
 -- ---- Arrival history, packed by pack_arrivals.py from the poller's local store ----
 
--- When a service day ends at a stop: halfway through the overnight gap between its last
--- bus and the next first bus, in minutes after midnight. A normal service (last 00:20,
--- first 05:30) cuts at 02:55; a night service (first 23:30, last 04:30) at 14:00, capped
--- at 12:00 so a service day's arrivals always fit daily_arrivals' offsets.
--- Arrivals before the cutoff belong to the previous day's service.
-CREATE OR REPLACE VIEW service_day_cutoffs AS
+-- Each service's first and last bus at each stop by day type, in minutes after midnight of
+-- the service day. A last bus earlier than the first is after midnight: 00:20 is 1460. When
+-- both are before 03:00 the whole trip is late at night (LTA lists several hundred, e.g.
+-- 00:15-00:30) and belongs to the evening before: 1455-1470.
+CREATE OR REPLACE VIEW service_times AS
 WITH times AS (
-    SELECT bus_stop_code, service_no,
-           extract(epoch FROM f)::int / 60 AS first_min,
-           extract(epoch FROM l)::int / 60 + CASE WHEN l < f THEN 1440 ELSE 0 END AS last_min
+    SELECT bus_stop_code, service_no, day_type,
+           extract(epoch FROM f)::int / 60 + CASE WHEN greatest(f, l) < '03:00' THEN 1440 ELSE 0 END AS first_min,
+           extract(epoch FROM l)::int / 60 AS last_min
     FROM bus_routes,
-         LATERAL (VALUES (wd_first_bus, wd_last_bus),
-                         (sat_first_bus, sat_last_bus),
-                         (sun_first_bus, sun_last_bus)) v(f, l)
+         LATERAL (VALUES ('wd', wd_first_bus, wd_last_bus),
+                         ('sat', sat_first_bus, sat_last_bus),
+                         ('sun', sun_first_bus, sun_last_bus)) v(day_type, f, l)
     WHERE f IS NOT NULL AND l IS NOT NULL
 )
+SELECT bus_stop_code, service_no, day_type, first_min,
+       last_min + CASE WHEN last_min < first_min THEN 1440 ELSE 0 END AS last_min
+FROM times;
+
+-- When a service day ends at a stop: halfway through the overnight gap between its last
+-- bus and the next first bus, in minutes after midnight. A normal service (last 00:20,
+-- first 05:30) cuts at 02:55. One that's finished long before midnight, like a morning
+-- peak service, would cut the evening before, so it cuts at midnight. A night service
+-- (first 23:30, last 04:30) would cut at 14:00, but is capped at 12:00 so a service day's
+-- arrivals always fit daily_arrivals' offsets.
+-- Arrivals before the cutoff belong to the previous day's service.
+CREATE OR REPLACE VIEW service_day_cutoffs AS
 SELECT bus_stop_code, service_no,
-       least(((max(last_min) + min(first_min) + 1440) / 2) % 1440, 720) AS cutoff_min
-FROM times
+       least(greatest((max(last_min) + min(first_min) - 1440) / 2, 0), 720) AS cutoff_min
+FROM service_times
 GROUP BY 1, 2;
 
--- One row per stop, service, visit and service day: about 3 bytes per arrival. Only
--- arrivals with live GPS predictions are packed.
+-- One row per stop, service, visit and service day: about 3 bytes per arrival.
 CREATE TABLE IF NOT EXISTS daily_arrivals (
     bus_stop_code   text,
     service_no      text,
@@ -100,8 +110,12 @@ CREATE TABLE IF NOT EXISTS daily_arrivals (
     -- Estimated arrival times in 4-second units after midnight (SG) of service_date, in
     -- order. smallint holds up to 36.4 hours: a 00:20 last bus is 21900 (87600 s / 4).
     arrival_offsets smallint[] NOT NULL,
+    -- Buses listed without live GPS, in the same units. One was due, but the time is only
+    -- the timetable's. NULL if there were none.
+    unmonitored_offsets smallint[],
     PRIMARY KEY (bus_stop_code, service_no, visit_number, service_date)
 );
+ALTER TABLE daily_arrivals ADD COLUMN IF NOT EXISTS unmonitored_offsets smallint[];
 
 CREATE TABLE IF NOT EXISTS packed_days (
     service_date date PRIMARY KEY,
@@ -110,9 +124,10 @@ CREATE TABLE IF NOT EXISTS packed_days (
     arrivals     int NOT NULL
 );
 
--- Periods the poller was running with no gap over 5 minutes (the tracker's MAX_GAP),
--- already widened by those 5 minutes at each end. Lets analysis tell "no bus came" from
--- "the poller wasn't running".
+-- Periods the poller was running with no gap over 5 minutes (the tracker's MAX_GAP) and no
+-- API outage, up to the end of the last packed day. Lets analysis tell "no bus came" from
+-- "we weren't watching". Allow 5 minutes after the start of a period: arrivals are only
+-- recorded from each stop's second poll.
 CREATE TABLE IF NOT EXISTS poller_coverage (
     covered_from timestamptz NOT NULL,
     covered_to   timestamptz NOT NULL,
@@ -131,15 +146,20 @@ RETURNS boolean LANGUAGE sql STABLE AS $$
     )
 $$;
 
--- Every packed arrival of p_service at p_stop in [p_from, p_to). History lags real time
+-- Every packed arrival of p_service at p_stop in [p_from, p_to). `monitored` is false for
+-- buses listed without live GPS, whose time is only the timetable's. History lags real time
 -- by a couple of days: recent days are on the poller's machine until they're packed.
-CREATE OR REPLACE FUNCTION stop_history(p_stop text, p_service text, p_from timestamptz, p_to timestamptz)
-RETURNS TABLE (arrived_at timestamptz, visit_number smallint) LANGUAGE sql STABLE AS $$
-    SELECT a.arrived_at, a.visit_number
+DROP FUNCTION IF EXISTS stop_history(text, text, timestamptz, timestamptz);  -- to allow new result columns
+CREATE FUNCTION stop_history(p_stop text, p_service text, p_from timestamptz, p_to timestamptz)
+RETURNS TABLE (arrived_at timestamptz, visit_number smallint, monitored boolean) LANGUAGE sql STABLE AS $$
+    SELECT a.arrived_at, a.visit_number, a.monitored
     FROM (
         SELECT (d.service_date::timestamp + make_interval(secs => 4 * o)) AT TIME ZONE 'Asia/Singapore' AS arrived_at,
-               d.visit_number
-        FROM daily_arrivals d, unnest(d.arrival_offsets) o
+               d.visit_number,
+               v.monitored
+        FROM daily_arrivals d,
+             LATERAL (VALUES (d.arrival_offsets, true), (d.unmonitored_offsets, false)) v(offsets, monitored),
+             unnest(v.offsets) o
         WHERE d.bus_stop_code = p_stop
           AND d.service_no = p_service
           AND d.service_date BETWEEN (p_from AT TIME ZONE 'Asia/Singapore')::date - 1
@@ -149,49 +169,82 @@ RETURNS TABLE (arrived_at timestamptz, visit_number smallint) LANGUAGE sql STABL
 $$;
 
 -- If you reach p_stop at p_at (Singapore time) on a p_day_type day ('wd', 'sat' or 'sun';
--- public holidays count as 'sun'), how long do you wait for p_service? Looks back
--- p_days days, skipping days the poller didn't fully cover. A covered day with no bus
--- within p_horizon counts in days_no_bus and as a p_horizon wait in the percentiles.
+-- public holidays count as 'sun'), how long do you wait for p_service?
 --   SELECT * FROM typical_wait('11361', '92', '08:00', 'wd');
-CREATE OR REPLACE FUNCTION typical_wait(
+--
+-- Days are service days: after midnight you're still on the evening before's service, so
+-- 00:15 with 'sat' is the night of Saturday to Sunday.
+--
+-- Looks back p_days days from p_as_of. `days` is how many the percentiles are based on; at 0
+-- they're NULL, because there's nothing to go on: no history yet, or the timetable has no
+-- p_service at p_stop between p_at and p_horizon later. A day when no bus came within
+-- p_horizon is in days_no_bus, and is a p_horizon wait in the percentiles. Left out:
+--   * days the poller didn't fully cover, or that aren't packed yet
+--   * days_no_gps: a bus without live GPS was due before the first tracked one, so we can't
+--     say how long the wait was
+DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval);
+DROP FUNCTION IF EXISTS typical_wait(text, text, time, text, int, interval, timestamptz);
+CREATE FUNCTION typical_wait(
     p_stop     text,
     p_service  text,
     p_at       time,
     p_day_type text,
-    p_days     int      DEFAULT 28,
-    p_horizon  interval DEFAULT '60 minutes'
+    p_days     int         DEFAULT 28,
+    p_horizon  interval    DEFAULT '60 minutes',
+    p_as_of    timestamptz DEFAULT now()
 )
-RETURNS TABLE (days int, days_no_bus int, median_wait_min numeric, p90_wait_min numeric)
+RETURNS TABLE (days int, days_no_bus int, median_wait_min numeric, p90_wait_min numeric, days_no_gps int)
 LANGUAGE sql STABLE AS $$
-    WITH dates AS (
-        SELECT d::date AS d, (d::date + p_at) AT TIME ZONE 'Asia/Singapore' AS t0
-        FROM generate_series(
-            (now() AT TIME ZONE 'Asia/Singapore')::date - p_days,
-            (now() AT TIME ZONE 'Asia/Singapore')::date - 1,
-            interval '1 day'
-        ) AS d
+    WITH at_time AS (
+        -- p_at as time since midnight of the service day; no row if p_service doesn't stop here
+        SELECT p_at - time '00:00'
+               + CASE WHEN p_at < time '00:00' + make_interval(mins => c.cutoff_min)
+                      THEN interval '24 hours' ELSE interval '0' END AS since_midnight
+        FROM service_day_cutoffs c
+        WHERE c.bus_stop_code = p_stop AND c.service_no = p_service
+    ),
+    dates AS (
+        SELECT (d + a.since_midnight) AT TIME ZONE 'Asia/Singapore' AS t0
+        FROM at_time a,
+             generate_series(1, p_days) AS ago,
+             LATERAL (SELECT (p_as_of AT TIME ZONE 'Asia/Singapore')::date - ago AS d) service_day
         WHERE CASE
-                  WHEN EXISTS (SELECT 1 FROM public_holidays h WHERE h.holiday = d::date) THEN 'sun'
+                  WHEN EXISTS (SELECT 1 FROM public_holidays h WHERE h.holiday = d) THEN 'sun'
                   WHEN extract(isodow FROM d) = 6 THEN 'sat'
                   WHEN extract(isodow FROM d) = 7 THEN 'sun'
                   ELSE 'wd'
               END = p_day_type
+          AND EXISTS (
+                  SELECT 1 FROM service_times s
+                  WHERE s.bus_stop_code = p_stop AND s.service_no = p_service AND s.day_type = p_day_type
+                    AND a.since_midnight <= make_interval(mins => s.last_min)
+                    AND a.since_midnight + p_horizon >= make_interval(mins => s.first_min)
+              )
     ),
-    history AS (
-        SELECT h.arrived_at
+    history AS MATERIALIZED (
+        SELECT h.arrived_at, h.monitored
         FROM stop_history(p_stop, p_service,
                           (SELECT min(t0) FROM dates), (SELECT max(t0) FROM dates) + p_horizon) h
     ),
-    waits AS (
-        SELECT (SELECT min(h.arrived_at) - c.t0
-                FROM history h
-                WHERE h.arrived_at >= c.t0 AND h.arrived_at < c.t0 + p_horizon) AS wait
+    firsts AS (
+        SELECT c.t0,
+               min(h.arrived_at) FILTER (WHERE h.monitored) AS tracked,
+               min(h.arrived_at) FILTER (WHERE NOT h.monitored) AS untracked
         FROM dates c
+        LEFT JOIN history h ON h.arrived_at >= c.t0 AND h.arrived_at < c.t0 + p_horizon
         WHERE poller_covered(p_stop, c.t0 - interval '5 minutes', c.t0 + p_horizon)
+        GROUP BY c.t0
+    ),
+    waits AS (
+        SELECT tracked IS NULL AS no_bus,
+               coalesce(untracked < coalesce(tracked, 'infinity'), false) AS no_gps,
+               extract(epoch FROM coalesce(tracked - t0, p_horizon)) / 60 AS wait
+        FROM firsts
     )
-    SELECT count(*)::int,
-           count(*) FILTER (WHERE wait IS NULL)::int,
-           round(percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM coalesce(wait, p_horizon)) / 60)::numeric, 1),
-           round(percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM coalesce(wait, p_horizon)) / 60)::numeric, 1)
+    SELECT count(*) FILTER (WHERE NOT no_gps)::int,
+           count(*) FILTER (WHERE no_bus AND NOT no_gps)::int,
+           round((percentile_cont(0.5) WITHIN GROUP (ORDER BY wait) FILTER (WHERE NOT no_gps))::numeric, 1),
+           round((percentile_cont(0.9) WITHIN GROUP (ORDER BY wait) FILTER (WHERE NOT no_gps))::numeric, 1),
+           count(*) FILTER (WHERE no_gps)::int
     FROM waits
 $$;

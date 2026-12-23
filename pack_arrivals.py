@@ -51,43 +51,54 @@ def service_date_of(ts: float, cutoff_min: int) -> date:
 def pack_events(rows, day: date, cutoffs: dict[tuple[str, str], int]) -> list[tuple]:
     """daily_arrivals rows for service date `day`.
 
-    `rows` are (stop, service, visit, last_eta, last_seen_at, gone_at) of GPS-monitored
-    arrivals, from a range wide enough to include all of the day's service.
+    `rows` are (stop, service, visit, last_eta, last_seen_at, gone_at, monitored) of
+    arrivals, from a range wide enough to include all of the day's service. Buses without
+    live GPS are kept apart: a bus was due, but its time is only the timetable's.
     """
     midnight = sg_midnight(day)
-    groups: dict[tuple, list[int]] = defaultdict(list)
-    for stop, service, visit, eta, seen, gone in rows:
+    groups: dict[tuple, tuple[list[int], list[int]]] = defaultdict(lambda: ([], []))
+    for stop, service, visit, eta, seen, gone, monitored in rows:
         estimate = min(max(eta, seen), gone)  # LTA's last prediction, clamped to when it must have passed
         if service_date_of(estimate, cutoffs.get((stop, service), DEFAULT_CUTOFF_MIN)) != day:
             continue
         offset = round((estimate - midnight) / UNIT_SECONDS)
         if 0 <= offset <= MAX_OFFSET:  # always true with cutoffs capped at noon
-            groups[(stop, service, visit or 1)].append(offset)
-    return [(stop, service, visit, day, sorted(offsets)) for (stop, service, visit), offsets in groups.items()]
+            groups[(stop, service, visit or 1)][0 if monitored else 1].append(offset)
+    return [
+        (stop, service, visit, day, sorted(gps), sorted(no_gps) or None)
+        for (stop, service, visit), (gps, no_gps) in groups.items()
+    ]
 
 
 def coverage_runs(cycles) -> list[tuple[float, float, str | None]]:
     """Periods of continuous polling from (ended_at, ok, failed, stop_codes) cycles.
 
-    Gaps over COVERAGE_GAP split a run, as do cycles where too many requests failed.
-    Runs are widened by COVERAGE_GAP at each end, so a window is covered when it lies
-    inside one: the same test the tracker applies between polls.
+    A run goes from its first good cycle to its last. Cycles where too many requests failed
+    don't count, but like the tracker a run carries on across up to COVERAGE_GAP without a
+    good one. A cycle where nothing succeeded, which is also how the poller logs an API
+    outage, always ends the run: arrivals during it were lost.
     """
-    by_codes: dict[str | None, list[float]] = defaultdict(list)
+    by_codes: dict[str | None, list[tuple[float, int, int]]] = defaultdict(list)
     for ended_at, ok, failed, codes in cycles:
-        if failed <= MAX_FAILED_SHARE * (ok + failed):
-            by_codes[codes].append(ended_at)
+        by_codes[codes].append((ended_at, ok, failed))
     runs = []
-    for codes, times in by_codes.items():
-        times.sort()
-        start = prev = times[0]
-        for t in times[1:]:
-            if t - prev > COVERAGE_GAP:
-                runs.append((start - COVERAGE_GAP, prev + COVERAGE_GAP, codes))
-                start = t
-            prev = t
-        runs.append((start - COVERAGE_GAP, prev + COVERAGE_GAP, codes))
+    for codes, group in by_codes.items():
+        start = prev = None
+        for t, ok, failed in sorted(group):
+            lost = failed and not ok
+            if start is not None and (lost or t - prev > COVERAGE_GAP):
+                runs.append((start, prev, codes))
+                start = None
+            if failed <= MAX_FAILED_SHARE * (ok + failed):
+                start = t if start is None else start
+                prev = t
+        if start is not None:
+            runs.append((start, prev, codes))
     return runs
+
+
+def clip_runs(runs, start: float, end: float) -> list[tuple[float, float, str | None]]:
+    return [(max(a, start), min(b, end), codes) for a, b, codes in runs if a < end and b > start]
 
 
 def upload_coverage(cur: psycopg.Cursor, runs) -> None:
@@ -115,26 +126,29 @@ def upload_coverage(cur: psycopg.Cursor, runs) -> None:
 def pack_day(neon: psycopg.Connection, local: sqlite3.Connection, day: date, cutoffs) -> tuple[int, int]:
     midnight = sg_midnight(day)
     events = local.execute(
-        "SELECT bus_stop_code, service_no, visit_number, last_eta, last_seen_at, gone_at"
-        " FROM arrival_events WHERE monitored = 1 AND gone_at >= ? AND gone_at < ?",
+        "SELECT bus_stop_code, service_no, visit_number, last_eta, last_seen_at, gone_at, monitored"
+        " FROM arrival_events WHERE gone_at >= ? AND gone_at < ?",
         (midnight, midnight + 2 * DAY),
     ).fetchall()
     rows = pack_events(events, day, cutoffs)
-    # Coverage over the same span as the day's service (to noon the next day); the next
-    # day's upload overlaps this one, and upload_coverage merges the overlap
+    # Coverage tells typical_wait that no arrivals means no bus, so it must never run ahead
+    # of the arrivals: tomorrow morning's belong to tomorrow's service, which isn't packed
+    # yet. Up to midnight everything is in. The next day's upload starts there and
+    # upload_coverage joins the two; the margin shows whether polling ran on across it.
+    end = midnight + DAY
     cycles = local.execute(
-        "SELECT ended_at, stops_ok, stops_failed, stop_codes FROM poller_cycles WHERE ended_at >= ? AND ended_at < ?",
-        (midnight - 2 * COVERAGE_GAP, midnight + DAY + DAY / 2),
+        "SELECT ended_at, stops_ok, stops_failed, stop_codes FROM poller_cycles WHERE ended_at >= ? AND ended_at <= ?",
+        (midnight - COVERAGE_GAP, end + COVERAGE_GAP),
     ).fetchall()
     arrivals = sum(len(r[4]) for r in rows)
     with neon.transaction(), neon.cursor() as cur:
         with cur.copy(
-            "COPY daily_arrivals (bus_stop_code, service_no, visit_number, service_date, arrival_offsets) FROM STDIN"
+            "COPY daily_arrivals (bus_stop_code, service_no, visit_number, service_date,"
+            " arrival_offsets, unmonitored_offsets) FROM STDIN"
         ) as copy:
             for row in rows:
                 copy.write_row(row)
-        if cycles:
-            upload_coverage(cur, coverage_runs(cycles))
+        upload_coverage(cur, clip_runs(coverage_runs(cycles), midnight, end))
         cur.execute("INSERT INTO packed_days (service_date, rows_packed, arrivals) VALUES (%s, %s, %s)",
                     (day, len(rows), arrivals))
     return len(rows), arrivals
